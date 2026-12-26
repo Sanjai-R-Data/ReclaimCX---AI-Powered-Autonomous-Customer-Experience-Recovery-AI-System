@@ -1,0 +1,101 @@
+id,name,price,stock
+1,Wireless Earbuds 1,199.00,21
+2,Cotton T-Shirt 1,349.00,22
+3,Steel Water Bottle 1,599.00,23
+4,Bluetooth Speaker 1,899.00,24
+5,Running Shoes 1,1299.00,25
+6,Laptop Stand 1,1899.00,26
+7,Phone Case 1,2499.00,27
+8,Mixer Grinder 1,3299.00,28
+9,Desk Lamp 1,199.00,29
+10,Travel Backpack 1,349.00,30
+11,Smart Watch 1,899.00,0
+12,USB-C Hub 1,2499.00,0
+13,Bedsheet Set 1,2499.00,33
+14,Pressure Cooker 1,1899.00,34
+15,Keyboard 1,2499.00,35
+16,Wireless Mouse 1,3299.00,36
+17,Sunglasses 1,199.00,37
+18,Power Bank 1,349.00,38
+19,Air Fryer 1,599.00,39
+20,Yoga Mat 1,899.00,40
+21,Wireless Earbuds 2,1299.00,41
+22,Cotton T-Shirt 2,1899.00,1
+23,Steel Water Bottle 2,1299.00,43
+24,Bluetooth Speaker 2,1299.00,44
+25,Running Shoes 2,199.00,45
+26,Laptop Stand 2,349.00,46
+27,Phone Case 2,599.00,47
+28,Mixer Grinder 2,899.00,48
+29,Desk Lamp 2,1299.00,49
+30,Travel Backpack 2,1899.00,50
+31,Smart Watch 2,1299.00,51
+32,USB-C Hub 2,1299.00,52
+33,Bedsheet Set 2,199.00,1
+34,Pressure Cooker 2,349.00,54
+35,Keyboard 2,599.00,55
+36,Wireless Mouse 2,899.00,56
+37,Sunglasses 2,1299.00,57
+38,Power Bank 2,1899.00,58
+39,Air Fryer 2,1299.00,59
+40,Yoga Mat 2,1299.00,60
+41,Wireless Earbuds 3,199.00,61
+42,Cotton T-Shirt 3,349.00,62
+43,Steel Water Bottle 3,599.00,63
+44,Bluetooth Speaker 3,899.00,1
+45,Running Shoes 3,1299.00,65
+46,Laptop Stand 3,1899.00,66
+47,Phone Case 3,1299.00,67
+48,Mixer Grinder 3,1299.00,68
+49,Desk Lamp 3,199.00,69
+50,Travel Backpack 3,349.00,70
+51,Smart Watch 3,599.00,71
+52,USB-C Hub 3,899.00,72
+53,Bedsheet Set 3,1299.00,73
+54,Pressure Cooker 3,1899.00,74
+55,Keyboard 3,1299.00,1
+56,Wireless Mouse 3,1299.00,76
+57,Sunglasses 3,199.00,77
+58,Power Bank 3,349.00,78
+59,Air Fryer 3,599.00,79
+60,Yoga Mat 3,899.00,80
+61,Wireless Earbuds 4,1299.00,81
+62,Cotton T-Shirt 4,1899.00,82
+63,Steel Water Bottle 4,1299.00,83
+64,Bluetooth Speaker 4,1299.00,84
+65,Running Shoes 4,199.00,85
+66,Laptop Stand 4,349.00,1
+67,Phone Case 4,599.00,87
+68,Mixer Grinder 4,899.00,88
+69,Desk Lamp 4,1299.00,89
+70,Travel Backpack 4,1899.00,20
+71,Smart Watch 4,1299.00,21
+72,USB-C Hub 4,1299.00,22
+73,Bedsheet Set 4,199.00,23
+74,Pressure Cooker 4,349.00,24
+75,Keyboard 4,599.00,25
+76,Wireless Mouse 4,899.00,26
+77,Sunglasses 4,1299.00,1
+78,Power Bank 4,1899.00,28
+79,Air Fryer 4,1299.00,29
+80,Yoga Mat 4,3299.00,30
+81,Wireless Earbuds 5,199.00,31
+82,Cotton T-Shirt 5,349.00,32
+83,Steel Water Bottle 5,599.00,33
+84,Bluetooth Speaker 5,899.00,34
+85,Running Shoes 5,1299.00,35
+86,Laptop Stand 5,1899.00,36
+87,Phone Case 5,2499.00,37
+88,Mixer Grinder 5,3299.00,0
+89,Desk Lamp 5,199.00,39
+90,Travel Backpack 5,349.00,40
+91,Smart Watch 5,599.00,41
+92,USB-C Hub 5,899.00,42
+93,Bedsheet Set 5,1299.00,43
+94,Pressure Cooker 5,1899.00,44
+95,Keyboard 5,2499.00,45
+96,Wireless Mouse 5,3299.00,46
+97,Sunglasses 5,199.00,47
+98,Power Bank 5,349.00,48
+99,Air Fryer 5,599.00,0
+100,Yoga Mat 5,899.00,50

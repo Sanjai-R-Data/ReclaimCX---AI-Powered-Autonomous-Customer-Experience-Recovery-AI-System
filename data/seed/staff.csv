@@ -1,0 +1,6 @@
+id,name,email,password_hash
+1,Aarav Sharma,staff01@example.com,FAKE_NOT_A_REAL_PASSWORD_HASH
+2,Diya Iyer,staff02@example.com,FAKE_NOT_A_REAL_PASSWORD_HASH
+3,Kabir Nair,staff03@example.com,FAKE_NOT_A_REAL_PASSWORD_HASH
+4,Ananya Reddy,staff04@example.com,FAKE_NOT_A_REAL_PASSWORD_HASH
+5,Vihaan Patel,staff05@example.com,FAKE_NOT_A_REAL_PASSWORD_HASH
