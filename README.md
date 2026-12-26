@@ -2,7 +2,7 @@
 
 TCS Socially Relevant Project (Project 06), AI for Business. Initial sector: **e-commerce**.
 
-> **Status (Day 1 complete):** Repository structure, PostgreSQL 18.6 database schema and seed data, Python 3.11 environment, Ollama `qwen3.5:4b` setup, hardened backend configuration, FastAPI `/health` check, and smoke tests are verified. The complaint recovery workflow (policy rules engine, recovery actions, LangGraph pipeline, and React frontend) is **planned and not yet implemented**. Timeline: 1 week.
+> **Status (Day 2 complete):** Repository structure, PostgreSQL 18.6 database schema and seed data, Python 3.11 environment, Ollama `qwen3.5:4b` setup, hardened backend configuration, FastAPI `/health` check, deterministic policy rules engine (`backend/app/policy/`), PostgreSQL fact loader, unit and real-DB integration tests (`65 passed`), and 100-case policy evaluation (`100/100 matched`) are verified. Complaint APIs, action execution, LangGraph pipeline, and React frontend are **planned and not yet implemented**. Timeline: 1 week.
 
 ---
 
@@ -31,10 +31,15 @@ The AI model will read complaints and draft replies. Deterministic Python policy
 - Local Ollama configured with `qwen3.5:4b` (thinking disabled by default, `num_ctx: 4096`).
 - Hardened configuration ([backend/app/config.py](backend/app/config.py), [backend/app/db.py](backend/app/db.py)) using `SecretStr`, sanitized database errors, and project-root `.env` resolution.
 - Minimal FastAPI app ([backend/app/main.py](backend/app/main.py)) exposing `GET /health` to verify PostgreSQL and Ollama connectivity (returns `"status": "ok"`).
-- Smoke test suite ([backend/tests/test_smoke.py](backend/tests/test_smoke.py)) passing (`4 passed`).
+- Smoke test suite ([backend/tests/test_smoke.py](backend/tests/test_smoke.py)) passing (`6 passed`).
 
-### Planned (Days 2–7 — Not Yet Implemented)
-- Policy rules engine (Day 2)
+### Completed (Day 2)
+- Deterministic Python policy rules engine ([backend/app/policy/](backend/app/policy/)) implementing `POLICY.md` with strict `Decimal` monetary validation and zero DB/AI/network dependencies inside `decide(facts)`.
+- Separate parameterized PostgreSQL fact loader (`load_facts()`) with ownership-first checks, `LEFT JOIN` item/product distinction, UTC 90-day refund window, multi-payment/refund conflict detection, and duplicate-action awareness.
+- Unit tests ([backend/tests/test_policy_engine.py](backend/tests/test_policy_engine.py)) and rolled-back PostgreSQL integration tests ([backend/tests/test_policy_facts_integration.py](backend/tests/test_policy_facts_integration.py)) — full suite passing (`65 passed`).
+- Independent 100-case policy evaluation harness ([scripts/eval_policy.py](scripts/eval_policy.py)) matching `100/100` cases.
+
+### Planned (Days 3–7 — Not Yet Implemented)
 - Complaint submission, customer/staff authentication, simulated recovery actions, human review endpoints, photo upload, and audit logging (Day 3)
 - LangGraph single-workflow AI pipeline integrating Ollama `qwen3.5:4b` (Day 4)
 - React + Tailwind CSS frontend for customers and staff (Day 5)
@@ -67,9 +72,16 @@ customer-recovery/
 │   │   ├── __init__.py
 │   │   ├── config.py        # Pydantic Settings (SecretStr, absolute .env path)
 │   │   ├── db.py            # PostgreSQL connectivity check (sanitized errors)
-│   │   └── main.py          # FastAPI app with GET /health
+│   │   ├── main.py          # FastAPI app with GET /health
+│   │   └── policy/
+│   │       ├── __init__.py  # Package exports
+│   │       ├── models.py    # ComplaintFacts, ProposedAction, Decision, OutcomeKind
+│   │       ├── engine.py    # Pure deterministic decide(facts) -> Decision
+│   │       └── facts.py     # Parameterized read-only PostgreSQL load_facts()
 │   └── tests/
-│       └── test_smoke.py    # Layout, Ollama, config, DB, and /health tests
+│       ├── test_smoke.py                   # Layout, Ollama, config, DB, and /health tests
+│       ├── test_policy_engine.py           # Pure unit & monetary validation tests
+│       └── test_policy_facts_integration.py # Rolled-back PostgreSQL integration tests
 ├── data/
 │   ├── seed/                # 12 CSV tables, load.sql, and dataset README.txt
 │   └── eval/                # Isolated 100-case test_complaints.csv
@@ -79,7 +91,8 @@ customer-recovery/
 ├── docs/                    # Project documentation and reports
 ├── frontend/                # React + Tailwind CSS app (planned, Day 5)
 ├── scripts/
-│   └── generate_data.py     # Synthetic dataset generator (reference copy)
+│   ├── generate_data.py     # Synthetic dataset generator (reference copy)
+│   └── eval_policy.py       # Read-only 100-case deterministic policy evaluation
 ├── uploads/                 # Local damage photos (FR-10; gitignored)
 ├── .env.example             # Environment variable template (placeholders only)
 ├── .gitignore
@@ -262,7 +275,7 @@ All data used is synthetic or public, and the AI model runs locally.
 ## Roadmap
 
 - [x] Day 1: setup, database load, Ollama verification, config hardening, health endpoint, smoke tests
-- [ ] Day 2: rules engine
+- [x] Day 2: deterministic policy rules engine, fact loader, unit & DB integration tests, 100/100 eval
 - [ ] Day 3: backend actions
 - [ ] Day 4: AI workflow
 - [ ] Day 5: frontend
