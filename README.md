@@ -31,7 +31,7 @@ The AI model will read complaints and draft replies. Deterministic Python policy
 - Local Ollama configured with `qwen3.5:4b` (thinking disabled by default, `num_ctx: 4096`).
 - Hardened configuration ([backend/app/config.py](backend/app/config.py), [backend/app/db.py](backend/app/db.py)) using `SecretStr`, sanitized database errors, and project-root `.env` resolution.
 - Minimal FastAPI app ([backend/app/main.py](backend/app/main.py)) exposing `GET /health` to verify PostgreSQL and Ollama connectivity (returns `"status": "ok"`).
-- Smoke test suite ([tests/test_smoke.py](tests/test_smoke.py)) passing (`4 passed`).
+- Smoke test suite ([backend/tests/test_smoke.py](backend/tests/test_smoke.py)) passing (`4 passed`).
 
 ### Planned (Days 2–7 — Not Yet Implemented)
 - Policy rules engine (Day 2)
@@ -68,7 +68,8 @@ customer-recovery/
 │   │   ├── config.py        # Pydantic Settings (SecretStr, absolute .env path)
 │   │   ├── db.py            # PostgreSQL connectivity check (sanitized errors)
 │   │   └── main.py          # FastAPI app with GET /health
-│   └── tests/               # Backend unit/integration tests (planned)
+│   └── tests/
+│       └── test_smoke.py    # Layout, Ollama, config, DB, and /health tests
 ├── data/
 │   ├── seed/                # 12 CSV tables, load.sql, and dataset README.txt
 │   └── eval/                # Isolated 100-case test_complaints.csv
@@ -79,8 +80,6 @@ customer-recovery/
 ├── frontend/                # React + Tailwind CSS app (planned, Day 5)
 ├── scripts/
 │   └── generate_data.py     # Synthetic dataset generator (reference copy)
-├── tests/
-│   └── test_smoke.py        # Day 1 layout, Ollama, config, and DB smoke tests
 ├── uploads/                 # Local damage photos (FR-10; gitignored)
 ├── .env.example             # Environment variable template (placeholders only)
 ├── .gitignore

@@ -1,8 +1,12 @@
+import logging
+
 import httpx
 from fastapi import FastAPI
 
 from backend.app.config import settings
 from backend.app.db import check_db_connection
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Autonomous Customer Experience Recovery", version="0.1.0")
 
@@ -25,7 +29,8 @@ async def health() -> dict:
                 else f"model {settings.ollama_model} missing (found: {models})"
             )
     except Exception as exc:
-        ollama_detail = str(exc)
+        logger.warning("Ollama health check failed (error_type=%s)", type(exc).__name__)
+        ollama_detail = "Ollama connection failed."
 
     return {
         "status": "ok" if (db_ok and ollama_ok) else "degraded",
