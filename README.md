@@ -274,8 +274,8 @@ All data used is synthetic or public, and the AI model runs locally.
 
 | Role | Member |
 |---|---|
-| Backend, database and policy rules | _TBD_ |
-| LangGraph, Ollama and evaluation | _TBD_ |
-| Frontend and test data | _TBD_ |
+| Backend, database and policy rules |   Tharnish Y |
+| LangGraph, Ollama and evaluation | Sanjai R |
+| Frontend and test data | Keerthana P |
 
 Documentation and testing are shared.
