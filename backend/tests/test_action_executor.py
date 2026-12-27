@@ -11,6 +11,7 @@ import secrets
 import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
 from io import BytesIO
@@ -22,9 +23,17 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from pydantic import SecretStr
 
+from backend.app.ai.classifier import ClassificationOutcome, ClassificationResult
+from backend.app.ai.reply_writer import (
+    VERIFICATION_PHRASE,
+    ReplyContext,
+    ReplyOutcome,
+    build_template_reply,
+)
+from backend.app.api.customer import get_classifier, get_reply_writer
 from backend.app.auth import create_access_token, hash_password
 from backend.app.config import settings
-from backend.app.db import get_db
+from backend.app.db import get_db, get_db_factory
 from backend.app.main import app
 from backend.app.services import action_executor as executor_module
 from backend.app.services.action_executor import ActionExecutionError, execute_recovery_action
@@ -77,6 +86,47 @@ def exec_env(
             raise
         finally:
             conn.close()
+
+    @contextmanager
+    def override_conn_ctx() -> Iterator[psycopg.Connection]:
+        conn = psycopg.connect(test_db_dsn, connect_timeout=5, autocommit=False)
+        try:
+            yield conn
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def override_get_db_factory():
+        return override_conn_ctx
+
+    classifier_state = {"type": "wrong_item"}
+
+    def stub_classifier(message: str) -> ClassificationOutcome:
+        return ClassificationOutcome(
+            result=ClassificationResult(
+                complaint_type=classifier_state["type"],
+                sentiment="negative",
+                urgency="medium",
+            ),
+            classification_source="ollama",
+            fallback_used=False,
+        )
+
+    def stub_reply_writer(ctx: ReplyContext) -> ReplyOutcome:
+        text = build_template_reply(ctx)
+        return ReplyOutcome(
+            reply=text,
+            reply_source="template",
+            fallback_used=False,
+            fallback_reason=None,
+            verification_prompt_included=(VERIFICATION_PHRASE in text),
+            complaint_status=ctx.complaint_status,
+            action_refs=tuple(
+                {"action_type": a.action_type, "status": a.status} for a in ctx.actions
+            ),
+        )
 
     with psycopg.connect(test_db_dsn, connect_timeout=5, autocommit=False) as conn:
         with conn.cursor() as cur:
@@ -151,15 +201,22 @@ def exec_env(
         conn.commit()
 
     app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_db_factory] = override_get_db_factory
+    app.dependency_overrides[get_classifier] = lambda: stub_classifier
+    app.dependency_overrides[get_reply_writer] = lambda: stub_reply_writer
     try:
         yield {
             "client": TestClient(app),
             "dsn": test_db_dsn,
             "upload_dir": upload_dir,
             "cust_token": create_access_token(940001, "customer", "s4_cust@example.invalid"),
+            "set_complaint_type": lambda t: classifier_state.__setitem__("type", t),
         }
     finally:
         app.dependency_overrides.pop(get_db, None)
+        app.dependency_overrides.pop(get_db_factory, None)
+        app.dependency_overrides.pop(get_classifier, None)
+        app.dependency_overrides.pop(get_reply_writer, None)
         with psycopg.connect(test_db_dsn, connect_timeout=5, autocommit=False) as conn:
             with conn.cursor() as cur:
                 cur.execute("DELETE FROM audit_log;")
@@ -530,6 +587,7 @@ def test_execution_failure_rolls_back_business_effects(
 
 def test_stage3_auto_out_of_stock_refund_executes_and_awaits_customer(exec_env: dict) -> None:
     # Order 940002 has out-of-stock product 940002 (qty 1, ₹750 <= ₹2000, paid) -> auto refund
+    exec_env["set_complaint_type"]("wrong_item")
     resp = exec_env["client"].post(
         "/customer/complaints",
         headers={"Authorization": f"Bearer {exec_env['cust_token']}"},
@@ -537,7 +595,6 @@ def test_stage3_auto_out_of_stock_refund_executes_and_awaits_customer(exec_env: 
             "order_id": "940002",
             "order_item_id": "940002",
             "message": "Wrong cable arrived.",
-            "complaint_type": "wrong_item",
         },
     )
     assert resp.status_code == 201
@@ -557,6 +614,7 @@ def test_stage3_auto_out_of_stock_refund_executes_and_awaits_customer(exec_env: 
 
 
 def test_stage3_human_approval_damaged_remains_pending_not_executed(exec_env: dict) -> None:
+    exec_env["set_complaint_type"]("damaged")
     resp = exec_env["client"].post(
         "/customer/complaints",
         headers={"Authorization": f"Bearer {exec_env['cust_token']}"},
@@ -564,7 +622,6 @@ def test_stage3_human_approval_damaged_remains_pending_not_executed(exec_env: di
             "order_id": "940002",
             "order_item_id": "940002",
             "message": "Cable jacket is torn.",
-            "complaint_type": "damaged",
         },
         files={"photo": ("damage.png", _make_valid_png(), "image/png")},
     )

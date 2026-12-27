@@ -13,6 +13,7 @@ import secrets
 import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
@@ -23,9 +24,18 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from pydantic import SecretStr
 
+from backend.app.ai import workflow as workflow_module
+from backend.app.ai.classifier import ClassificationOutcome, ClassificationResult
+from backend.app.ai.reply_writer import (
+    VERIFICATION_PHRASE,
+    ReplyContext,
+    ReplyOutcome,
+    build_template_reply,
+)
+from backend.app.api.customer import get_classifier, get_reply_writer
 from backend.app.auth import create_access_token, hash_password
 from backend.app.config import settings
-from backend.app.db import get_db
+from backend.app.db import get_db, get_db_factory
 from backend.app.main import app
 from backend.app.services import recovery as recovery_module
 
@@ -79,6 +89,47 @@ def stage3_env(
             raise
         finally:
             conn.close()
+
+    @contextmanager
+    def override_conn_ctx() -> Iterator[psycopg.Connection]:
+        conn = psycopg.connect(test_db_dsn, connect_timeout=5, autocommit=False)
+        try:
+            yield conn
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def override_get_db_factory():
+        return override_conn_ctx
+
+    classifier_state = {"type": "wrong_item"}
+
+    def stub_classifier(message: str) -> ClassificationOutcome:
+        return ClassificationOutcome(
+            result=ClassificationResult(
+                complaint_type=classifier_state["type"],
+                sentiment="negative",
+                urgency="medium",
+            ),
+            classification_source="ollama",
+            fallback_used=False,
+        )
+
+    def stub_reply_writer(ctx: ReplyContext) -> ReplyOutcome:
+        text = build_template_reply(ctx)
+        return ReplyOutcome(
+            reply=text,
+            reply_source="template",
+            fallback_used=False,
+            fallback_reason=None,
+            verification_prompt_included=(VERIFICATION_PHRASE in text),
+            complaint_status=ctx.complaint_status,
+            action_refs=tuple(
+                {"action_type": a.action_type, "status": a.status} for a in ctx.actions
+            ),
+        )
 
     with psycopg.connect(test_db_dsn, connect_timeout=5, autocommit=False) as conn:
         with conn.cursor() as cur:
@@ -144,6 +195,9 @@ def stage3_env(
         conn.commit()
 
     app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_db_factory] = override_get_db_factory
+    app.dependency_overrides[get_classifier] = lambda: stub_classifier
+    app.dependency_overrides[get_reply_writer] = lambda: stub_reply_writer
     try:
         yield {
             "client": TestClient(app),
@@ -151,9 +205,13 @@ def stage3_env(
             "upload_dir": upload_dir,
             "cust1_token": create_access_token(930001, "customer", "s3_cust1@example.invalid"),
             "cust2_token": create_access_token(930002, "customer", "s3_cust2@example.invalid"),
+            "set_complaint_type": lambda t: classifier_state.__setitem__("type", t),
         }
     finally:
         app.dependency_overrides.pop(get_db, None)
+        app.dependency_overrides.pop(get_db_factory, None)
+        app.dependency_overrides.pop(get_classifier, None)
+        app.dependency_overrides.pop(get_reply_writer, None)
         with psycopg.connect(test_db_dsn, connect_timeout=5, autocommit=False) as conn:
             with conn.cursor() as cur:
                 cur.execute("DELETE FROM audit_log;")
@@ -218,6 +276,7 @@ def _fetch_complaint_state(dsn: str, complaint_id: int) -> tuple[str, list[tuple
 
 def test_eligible_auto_wrong_item_persists_approved_action_and_audit(stage3_env: dict) -> None:
     client = stage3_env["client"]
+    stage3_env["set_complaint_type"]("wrong_item")
     resp = client.post(
         "/customer/complaints",
         headers=_auth_header(stage3_env["cust1_token"]),
@@ -225,7 +284,6 @@ def test_eligible_auto_wrong_item_persists_approved_action_and_audit(stage3_env:
             "order_id": "930001",
             "order_item_id": "930001",
             "message": "Received the wrong keyboard layout.",
-            "complaint_type": "wrong_item",
         },
     )
     assert resp.status_code == 201
@@ -250,6 +308,7 @@ def test_eligible_auto_wrong_item_persists_approved_action_and_audit(stage3_env:
         "policy_decided",
         "recovery_actions_persisted",
         "action_executed",
+        "reply_generated",
     ]
     assert audits[2][1]["outcome"] == "auto_eligible"
     assert audits[2][1]["needs_human"] is False
@@ -258,6 +317,7 @@ def test_eligible_auto_wrong_item_persists_approved_action_and_audit(stage3_env:
     assert audits[4][1]["action_type"] == "replacement"
     assert audits[4][1]["status"] == "done"
     assert audits[4][1]["remaining_stock"] == 9
+    assert audits[5][1]["reply"] == body["reply"]
     assert "photo_path" not in str(audits)
 
     with psycopg.connect(stage3_env["dsn"], connect_timeout=5) as conn:
@@ -268,13 +328,13 @@ def test_eligible_auto_wrong_item_persists_approved_action_and_audit(stage3_env:
 
 def test_eligible_auto_delayed_order_persists_coupon_and_priority(stage3_env: dict) -> None:
     client = stage3_env["client"]
+    stage3_env["set_complaint_type"]("delayed")
     resp = client.post(
         "/customer/complaints",
         headers=_auth_header(stage3_env["cust1_token"]),
         data={
             "order_id": "930001",
             "message": "Order arrived four days late.",
-            "complaint_type": "delayed",
         },
     )
     assert resp.status_code == 201
@@ -288,11 +348,12 @@ def test_eligible_auto_delayed_order_persists_coupon_and_priority(stage3_env: di
     ]
     assert audits[2][1]["outcome"] == "auto_eligible"
     assert audits[3][1]["persisted_count"] == 2
-    assert [s for s, _ in audits[4:]] == ["action_executed", "action_executed"]
+    assert [s for s, _ in audits[4:]] == ["action_executed", "action_executed", "reply_generated"]
 
 
 def test_damaged_with_photo_persists_pending_approval_and_awaiting_human(stage3_env: dict) -> None:
     client = stage3_env["client"]
+    stage3_env["set_complaint_type"]("damaged")
     resp = client.post(
         "/customer/complaints",
         headers=_auth_header(stage3_env["cust1_token"]),
@@ -300,7 +361,6 @@ def test_damaged_with_photo_persists_pending_approval_and_awaiting_human(stage3_
             "order_id": "930001",
             "order_item_id": "930001",
             "message": "Keyboard keycaps arrived cracked.",
-            "complaint_type": "damaged",
         },
         files={"photo": ("damage.png", _make_valid_png(), "image/png")},
     )
@@ -324,6 +384,7 @@ def test_damaged_with_photo_persists_pending_approval_and_awaiting_human(stage3_
 
 def test_ineligible_complaint_without_photo_routes_to_awaiting_human_no_action(stage3_env: dict) -> None:
     client = stage3_env["client"]
+    stage3_env["set_complaint_type"]("damaged")
     resp = client.post(
         "/customer/complaints",
         headers=_auth_header(stage3_env["cust1_token"]),
@@ -331,7 +392,6 @@ def test_ineligible_complaint_without_photo_routes_to_awaiting_human_no_action(s
             "order_id": "930001",
             "order_item_id": "930001",
             "message": "Item arrived damaged but I have no photo.",
-            "complaint_type": "damaged",
         },
     )
     assert resp.status_code == 201
@@ -348,6 +408,7 @@ def test_ineligible_complaint_without_photo_routes_to_awaiting_human_no_action(s
 
 def test_existing_live_complaint_routes_second_complaint_to_awaiting_human(stage3_env: dict) -> None:
     client = stage3_env["client"]
+    stage3_env["set_complaint_type"]("wrong_item")
     # First complaint is eligible for auto replacement
     first = client.post(
         "/customer/complaints",
@@ -356,7 +417,6 @@ def test_existing_live_complaint_routes_second_complaint_to_awaiting_human(stage
             "order_id": "930001",
             "order_item_id": "930001",
             "message": "Wrong item received.",
-            "complaint_type": "wrong_item",
         },
     )
     assert first.status_code == 201
@@ -370,7 +430,6 @@ def test_existing_live_complaint_routes_second_complaint_to_awaiting_human(stage
             "order_id": "930001",
             "order_item_id": "930001",
             "message": "Submitting again about the same keyboard.",
-            "complaint_type": "wrong_item",
         },
     )
     assert second.status_code == 201
@@ -424,6 +483,7 @@ def test_existing_item_recovery_action_on_resolved_complaint(
             )
         conn.commit()
 
+    stage3_env["set_complaint_type"]("wrong_item")
     resp = stage3_env["client"].post(
         "/customer/complaints",
         headers=_auth_header(stage3_env["cust1_token"]),
@@ -431,7 +491,6 @@ def test_existing_item_recovery_action_on_resolved_complaint(
             "order_id": "930001",
             "order_item_id": "930001",
             "message": "Follow-up wrong item claim.",
-            "complaint_type": "wrong_item",
         },
     )
     assert resp.status_code == 201
@@ -463,10 +522,9 @@ def test_concurrent_submissions_cannot_create_duplicate_live_actions(stage3_env:
         barrier.wait(timeout=5)
         return orig_lock(*args, **kwargs)
 
-    from backend.app.api import customer as customer_api
-
-    orig_api_lock = customer_api.lock_order_and_item
-    customer_api.lock_order_and_item = synchronized_lock
+    stage3_env["set_complaint_type"]("wrong_item")
+    orig_wf_lock = workflow_module.lock_order_and_item
+    workflow_module.lock_order_and_item = synchronized_lock
     try:
         def submit_one(idx: int):
             with TestClient(app) as local_client:
@@ -477,7 +535,6 @@ def test_concurrent_submissions_cannot_create_duplicate_live_actions(stage3_env:
                         "order_id": "930001",
                         "order_item_id": "930001",
                         "message": f"Concurrent wrong item {idx}.",
-                        "complaint_type": "wrong_item",
                     },
                 )
 
@@ -487,7 +544,7 @@ def test_concurrent_submissions_cannot_create_duplicate_live_actions(stage3_env:
             r1 = f1.result(timeout=15)
             r2 = f2.result(timeout=15)
     finally:
-        customer_api.lock_order_and_item = orig_api_lock
+        workflow_module.lock_order_and_item = orig_wf_lock
 
     assert r1.status_code == 201
     assert r2.status_code == 201
@@ -524,8 +581,6 @@ def test_policy_facts_loaded_from_same_transaction_connection(
     orig_load_facts = recovery_module.load_facts
     orig_write_audit = recovery_module._write_audit_log
 
-    from backend.app.api import customer as customer_api
-
     def spy_lock(conn, **kwargs):
         seen_conns.append(id(conn))
         return orig_lock(conn, **kwargs)
@@ -538,10 +593,11 @@ def test_policy_facts_loaded_from_same_transaction_connection(
         seen_conns.append(id(conn))
         return orig_write_audit(conn, **kwargs)
 
-    monkeypatch.setattr(customer_api, "lock_order_and_item", spy_lock)
+    monkeypatch.setattr(workflow_module, "lock_order_and_item", spy_lock)
     monkeypatch.setattr(recovery_module, "load_facts", spy_load_facts)
     monkeypatch.setattr(recovery_module, "_write_audit_log", spy_audit)
 
+    stage3_env["set_complaint_type"]("wrong_item")
     resp = stage3_env["client"].post(
         "/customer/complaints",
         headers=_auth_header(stage3_env["cust1_token"]),
@@ -549,7 +605,6 @@ def test_policy_facts_loaded_from_same_transaction_connection(
             "order_id": "930001",
             "order_item_id": "930001",
             "message": "Wrong keyboard received.",
-            "complaint_type": "wrong_item",
         },
     )
     assert resp.status_code == 201
@@ -568,6 +623,7 @@ def test_failed_policy_persistence_rolls_back_all_changes_and_removes_photo(
 
     monkeypatch.setattr(recovery_module, "_write_audit_log", boom_audit)
 
+    stage3_env["set_complaint_type"]("damaged")
     resp = stage3_env["client"].post(
         "/customer/complaints",
         headers=_auth_header(stage3_env["cust1_token"]),
@@ -575,7 +631,6 @@ def test_failed_policy_persistence_rolls_back_all_changes_and_removes_photo(
             "order_id": "930001",
             "order_item_id": "930001",
             "message": "Damaged keyboard with photo.",
-            "complaint_type": "damaged",
         },
         files={"photo": ("damaged.png", _make_valid_png(), "image/png")},
     )
@@ -603,7 +658,6 @@ def test_ownership_protections_remain_intact(stage3_env: dict) -> None:
         data={
             "order_id": "930002",
             "message": "Trying to access another customer's order.",
-            "complaint_type": "wrong_item",
         },
         files={"photo": ("x.png", _make_valid_png(), "image/png")},
     )
@@ -617,7 +671,6 @@ def test_ownership_protections_remain_intact(stage3_env: dict) -> None:
             "order_id": "930001",
             "order_item_id": "930002",
             "message": "Trying to reference another order's item.",
-            "complaint_type": "wrong_item",
         },
         files={"photo": ("x.png", _make_valid_png(), "image/png")},
     )
@@ -636,6 +689,7 @@ def test_ownership_protections_remain_intact(stage3_env: dict) -> None:
 
 def test_order_level_same_type_live_complaint_routes_to_awaiting_human(stage3_env: dict) -> None:
     client = stage3_env["client"]
+    stage3_env["set_complaint_type"]("delayed")
     # First delayed complaint (order_item_id=None) auto-executes coupon + priority_ticket
     first = client.post(
         "/customer/complaints",
@@ -643,7 +697,6 @@ def test_order_level_same_type_live_complaint_routes_to_awaiting_human(stage3_en
         data={
             "order_id": "930001",
             "message": "First delayed complaint.",
-            "complaint_type": "delayed",
         },
     )
     assert first.status_code == 201
@@ -656,7 +709,6 @@ def test_order_level_same_type_live_complaint_routes_to_awaiting_human(stage3_en
         data={
             "order_id": "930001",
             "message": "Second delayed complaint.",
-            "complaint_type": "delayed",
         },
     )
     assert second.status_code == 201
@@ -686,13 +738,13 @@ def test_order_level_different_type_without_coupon_uses_normal_policy(stage3_env
         conn.commit()
 
     # Different complaint_type ('delayed') with no coupon conflict executes normally
+    stage3_env["set_complaint_type"]("delayed")
     resp = stage3_env["client"].post(
         "/customer/complaints",
         headers=_auth_header(stage3_env["cust1_token"]),
         data={
             "order_id": "930001",
             "message": "Order arrived four days late.",
-            "complaint_type": "delayed",
         },
     )
     assert resp.status_code == 201
@@ -741,6 +793,7 @@ def test_order_level_coupon_guard_by_status(
         conn.commit()
 
     # Submit a different complaint type ('wrong_item') on the same order
+    stage3_env["set_complaint_type"]("wrong_item")
     resp = stage3_env["client"].post(
         "/customer/complaints",
         headers=_auth_header(stage3_env["cust1_token"]),
@@ -748,7 +801,6 @@ def test_order_level_coupon_guard_by_status(
             "order_id": "930001",
             "order_item_id": "930001",
             "message": "Wrong keyboard received.",
-            "complaint_type": "wrong_item",
         },
     )
     assert resp.status_code == 201
@@ -776,10 +828,9 @@ def test_concurrent_same_order_delayed_complaints_cannot_bypass_guard(stage3_env
         barrier.wait(timeout=5)
         return orig_lock(*args, **kwargs)
 
-    from backend.app.api import customer as customer_api
-
-    orig_api_lock = customer_api.lock_order_and_item
-    customer_api.lock_order_and_item = synchronized_lock
+    stage3_env["set_complaint_type"]("delayed")
+    orig_wf_lock = workflow_module.lock_order_and_item
+    workflow_module.lock_order_and_item = synchronized_lock
     try:
         def submit_one(idx: int):
             with TestClient(app) as local_client:
@@ -789,7 +840,6 @@ def test_concurrent_same_order_delayed_complaints_cannot_bypass_guard(stage3_env
                     data={
                         "order_id": "930001",
                         "message": f"Concurrent delayed {idx}.",
-                        "complaint_type": "delayed",
                     },
                 )
 
@@ -799,7 +849,7 @@ def test_concurrent_same_order_delayed_complaints_cannot_bypass_guard(stage3_env
             r1 = f1.result(timeout=15)
             r2 = f2.result(timeout=15)
     finally:
-        customer_api.lock_order_and_item = orig_api_lock
+        workflow_module.lock_order_and_item = orig_wf_lock
 
     assert r1.status_code == 201
     assert r2.status_code == 201

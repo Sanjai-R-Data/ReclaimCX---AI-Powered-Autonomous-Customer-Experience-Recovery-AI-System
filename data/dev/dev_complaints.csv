@@ -1,0 +1,31 @@
+dev_id,message,expected_type,category,notes
+1,"My order was supposed to arrive four days ago, but the tracking still shows it in transit.",delayed,clean,Clear late delivery past promised date
+2,"Delivery has been pushed back twice this week and my parcel still has not reached me.",delayed,clean,Repeated delivery postponement
+3,"Mera order abhi tak nahi aaya bhai, promised date nikal gayi 3 din pehle.",delayed,hinglish,Hinglish late delivery after promised date
+4,"my packge is vry late still waitng fr delivry since monday",delayed,typo,Misspelled delivery delay complaint
+5,"Ordered this for my sister's birthday tomorrow and it is still stuck at the hub.",delayed,ambiguous,Implies delay without explicitly saying late
+6,"The ceramic coffee mug arrived shattered into pieces inside the shipping box.",damaged,clean,Clear broken product on arrival
+7,"My laptop stand came with a bent metal leg and deep scratches across the surface.",damaged,clean,Clear physical damage on delivery
+8,"Box khola toh bottle leak ho rahi thi aur dhakkan tuta hua tha.",damaged,hinglish,Hinglish leaking and broken cap
+9,"recieved the headphons with crcked earcup and brken wire",damaged,typo,Misspelled physical damage complaint
+10,"The outer box looked fine but when I plugged in the blender, the plastic jar already had a hairline crack.",damaged,ambiguous,Subtle damage noticed despite intact outer box
+11,"I ordered a pack of three cables, but only one cable was inside the package.",missing_item,clean,Partial quantity missing from pack
+12,"The keyboard arrived without its USB receiver dongle or charging cable.",missing_item,clean,Missing accessories from order
+13,"Parcel mein sirf shirt aayi hai, saath wala belt gayab hai box se.",missing_item,hinglish,Hinglish missing item from parcel
+14,"charger adapter is missng frm my box only got the manual",missing_item,typo,Misspelled missing item complaint
+15,"Everything in the box was intact, except the free tripod listed on the order summary was not packed.",missing_item,ambiguous,Missing bundled item despite intact box
+16,"I ordered a black size M jacket, but you delivered a green size XL one instead.",wrong_item,clean,Wrong color and size delivered
+17,"The box had a wireless mouse inside instead of the mechanical keyboard I paid for.",wrong_item,clean,Completely different product shipped
+18,"Maine wireless earbuds mangwaye the, par aapne wired earphones bhej diye.",wrong_item,hinglish,Hinglish wrong product received
+19,"u sent me rong color shoes i ordrd navy blue not brown",wrong_item,typo,Misspelled wrong variant received
+20,"Same brand and box style as expected, but this is the older 64GB variant instead of the 128GB model on my invoice.",wrong_item,ambiguous,Wrong storage variant with similar packaging
+21,"My return was picked up ten days ago, and my refund still has not appeared in my bank account.",refund_delay,clean,Return collected but refund missing
+22,"Customer support approved my refund last week, yet the money has not been credited back.",refund_delay,clean,Approved refund not yet credited
+23,"Order cancel kiye 12 din ho gaye par refund abhi tak mere account mein nahi aaya.",refund_delay,hinglish,Hinglish delayed cancellation refund
+24,"my refnd is stil pendng no money creditd after 9 days",refund_delay,typo,Misspelled pending refund complaint
+25,"The app has shown my returned item payment as 'processing' for over a week with nothing in my UPI history.",refund_delay,ambiguous,Delayed refund phrased via UPI/processing status
+26,"Hello, I have a problem with my recent order. Please help me.",unclear,clean,Generic issue with no complaint type stated
+27,"Can someone from support call me regarding order details?",unclear,clean,Callback request without specifying problem
+28,"Bhai mere order mein kuch issue hai, jaldi check karo na please.",unclear,hinglish,Hinglish vague issue request
+29,"plz hlp somthing is nt ryt wid my ordr",unclear,typo,Misspelled vague complaint
+30,"I need assistance with the item I got yesterday—not sure what option to pick here.",unclear,ambiguous,No concrete symptom described

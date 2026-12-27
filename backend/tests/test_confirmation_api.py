@@ -11,6 +11,7 @@ import secrets
 import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 import psycopg
 import pytest
@@ -19,7 +20,7 @@ from pydantic import SecretStr
 
 from backend.app.auth import create_access_token, hash_password
 from backend.app.config import settings
-from backend.app.db import get_db
+from backend.app.db import get_db, get_db_factory
 from backend.app.main import app
 from backend.app.services import complaints as complaints_service
 
@@ -64,6 +65,10 @@ def confirm_env(
             raise
         finally:
             conn.close()
+
+    @contextmanager
+    def override_conn_ctx() -> Iterator[psycopg.Connection]:
+        yield from override_get_db()
 
     with psycopg.connect(test_db_dsn, connect_timeout=5, autocommit=False) as conn:
         with conn.cursor() as cur:
@@ -138,6 +143,7 @@ def confirm_env(
         conn.commit()
 
     app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_db_factory] = lambda: override_conn_ctx
     try:
         yield {
             "client": TestClient(app),
@@ -148,6 +154,7 @@ def confirm_env(
         }
     finally:
         app.dependency_overrides.pop(get_db, None)
+        app.dependency_overrides.pop(get_db_factory, None)
         with psycopg.connect(test_db_dsn, connect_timeout=5, autocommit=False) as conn:
             with conn.cursor() as cur:
                 cur.execute("DELETE FROM audit_log;")

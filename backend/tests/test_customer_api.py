@@ -12,6 +12,7 @@ import secrets
 import struct
 import zlib
 from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import date
 from decimal import Decimal
 from io import BytesIO
@@ -23,9 +24,17 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from pydantic import SecretStr
 
+from backend.app.ai.classifier import ClassificationOutcome, ClassificationResult
+from backend.app.ai.reply_writer import (
+    VERIFICATION_PHRASE,
+    ReplyContext,
+    ReplyOutcome,
+    build_template_reply,
+)
+from backend.app.api.customer import get_classifier, get_reply_writer
 from backend.app.auth import create_access_token, hash_password
 from backend.app.config import settings
-from backend.app.db import get_db
+from backend.app.db import get_db, get_db_factory
 from backend.app.main import app
 from backend.app.services import uploads as uploads_module
 
@@ -131,6 +140,47 @@ def customer_env(
         finally:
             conn.close()
 
+    @contextmanager
+    def override_conn_ctx() -> Iterator[psycopg.Connection]:
+        conn = psycopg.connect(test_db_dsn, connect_timeout=5, autocommit=False)
+        try:
+            yield conn
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def override_get_db_factory():
+        return override_conn_ctx
+
+    classifier_state = {"type": "delayed"}
+
+    def stub_classifier(message: str) -> ClassificationOutcome:
+        return ClassificationOutcome(
+            result=ClassificationResult(
+                complaint_type=classifier_state["type"],
+                sentiment="negative",
+                urgency="medium",
+            ),
+            classification_source="ollama",
+            fallback_used=False,
+        )
+
+    def stub_reply_writer(ctx: ReplyContext) -> ReplyOutcome:
+        text = build_template_reply(ctx)
+        return ReplyOutcome(
+            reply=text,
+            reply_source="template",
+            fallback_used=False,
+            fallback_reason=None,
+            verification_prompt_included=(VERIFICATION_PHRASE in text),
+            complaint_status=ctx.complaint_status,
+            action_refs=tuple(
+                {"action_type": a.action_type, "status": a.status} for a in ctx.actions
+            ),
+        )
+
     # Seed isolated fixture records in customer_recovery_test (IDs 920001..920010)
     with psycopg.connect(test_db_dsn, connect_timeout=5, autocommit=False) as conn:
         with conn.cursor() as cur:
@@ -184,6 +234,9 @@ def customer_env(
         conn.commit()
 
     app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_db_factory] = override_get_db_factory
+    app.dependency_overrides[get_classifier] = lambda: stub_classifier
+    app.dependency_overrides[get_reply_writer] = lambda: stub_reply_writer
     try:
         yield {
             "client": TestClient(app),
@@ -192,9 +245,13 @@ def customer_env(
             "cust1_token": create_access_token(920001, "customer", "cust1_s2@example.invalid"),
             "cust2_token": create_access_token(920002, "customer", "cust2_s2@example.invalid"),
             "staff_token": create_access_token(920001, "staff", "staff1_s2@example.invalid"),
+            "set_complaint_type": lambda t: classifier_state.__setitem__("type", t),
         }
     finally:
         app.dependency_overrides.pop(get_db, None)
+        app.dependency_overrides.pop(get_db_factory, None)
+        app.dependency_overrides.pop(get_classifier, None)
+        app.dependency_overrides.pop(get_reply_writer, None)
         with psycopg.connect(test_db_dsn, connect_timeout=5, autocommit=False) as conn:
             with conn.cursor() as cur:
                 cur.execute("DELETE FROM audit_log;")
@@ -265,8 +322,117 @@ def test_customer_gets_only_own_complaints(customer_env: dict) -> None:
     assert complaints[0]["id"] == 920001
     assert complaints[0]["order_id"] == 920001
     assert complaints[0]["has_photo"] is False
+    assert complaints[0]["reply"] is None
+    assert complaints[0]["reply_source"] is None
     assert "photo_path" not in complaints[0]
+    assert set(complaints[0].keys()) == {
+        "id",
+        "order_id",
+        "order_item_id",
+        "message",
+        "has_photo",
+        "complaint_type",
+        "sentiment",
+        "urgency",
+        "status",
+        "created_at",
+        "reply",
+        "reply_source",
+    }
     assert all(c["id"] != 920002 for c in complaints)
+
+
+def test_get_complaints_returns_latest_reply_and_respects_isolation(
+    customer_env: dict,
+) -> None:
+    from psycopg.types.json import Jsonb
+
+    # Seed audit events:
+    # - complaint 920001 (cust1): older reply, newer reply (same timestamp higher id wins),
+    #   and a non-reply audit event after it (must be ignored).
+    # - complaint 920002 (cust2): distinct secret reply (must never leak to cust1).
+    with psycopg.connect(customer_env["dsn"], connect_timeout=5, autocommit=False) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO audit_log (id, complaint_id, step, details, created_at)
+                VALUES
+                    (920101, 920001, 'reply_generated', %s, '2026-11-27T10:00:00+00:00'),
+                    (920102, 920001, 'reply_generated', %s, '2026-11-27T11:00:00+00:00'),
+                    (920103, 920001, 'reply_generated', %s, '2026-11-27T11:00:00+00:00'),
+                    (920104, 920001, 'policy_decided',  %s, '2026-11-27T12:00:00+00:00'),
+                    (920105, 920002, 'reply_generated', %s, '2026-11-28T12:00:00+00:00');
+                """,
+                (
+                    Jsonb({"reply": "Old reply text.", "reply_source": "template"}),
+                    Jsonb({"reply": "Middle reply text.", "reply_source": "template"}),
+                    Jsonb({"reply": "Latest saved reply.", "reply_source": "ollama"}),
+                    Jsonb({"reply": "Wrong step ignored.", "reply_source": "ollama"}),
+                    Jsonb({"reply": "CUST2_SECRET_REPLY", "reply_source": "ollama"}),
+                ),
+            )
+            # Also add a second complaint for cust1 with NO reply_generated event
+            cur.execute(
+                """
+                INSERT INTO complaints
+                    (id, customer_id, order_id, order_item_id, message, photo_path, complaint_type, status, created_at)
+                VALUES
+                    (920003, 920001, 920001, 920001, 'No reply yet', 'complaints/secret.png', 'delayed', 'open', '2026-11-26T09:00:00+00:00');
+                """
+            )
+            cur.execute(
+                """
+                INSERT INTO audit_log (id, complaint_id, step, details, created_at)
+                VALUES (920106, 920003, 'complaint_submitted', %s, '2026-11-26T09:00:00+00:00');
+                """,
+                (Jsonb({"order_id": 920001}),),
+            )
+        conn.commit()
+
+    # Ensure GET does not invoke classifier or reply writer
+    def fail_if_called(*_args, **_kwargs):
+        raise AssertionError("GET /customer/complaints must not invoke AI models.")
+
+    app.dependency_overrides[get_classifier] = lambda: fail_if_called
+    app.dependency_overrides[get_reply_writer] = lambda: fail_if_called
+
+    client = customer_env["client"]
+    resp = client.get("/customer/complaints", headers=_auth_header(customer_env["cust1_token"]))
+    assert resp.status_code == 200
+    items = resp.json()
+    assert [c["id"] for c in items] == [920001, 920003]
+
+    # Complaint 920001 returns latest reply_generated (id=920103)
+    c1 = items[0]
+    assert c1["reply"] == "Latest saved reply."
+    assert c1["reply_source"] == "ollama"
+    assert "photo_path" not in c1
+
+    # Complaint 920003 has no reply_generated row -> null values, photo_path still hidden
+    c3 = items[1]
+    assert c3["has_photo"] is True
+    assert c3["reply"] is None
+    assert c3["reply_source"] is None
+    assert "photo_path" not in c3
+
+    # No cross-customer audit leakage
+    assert "CUST2_SECRET_REPLY" not in resp.text
+
+    # Customer 2 sees only their own complaint and saved reply
+    resp2 = client.get("/customer/complaints", headers=_auth_header(customer_env["cust2_token"]))
+    assert resp2.status_code == 200
+    items2 = resp2.json()
+    assert len(items2) == 1
+    assert items2[0]["id"] == 920002
+    assert items2[0]["reply"] == "CUST2_SECRET_REPLY"
+    assert items2[0]["reply_source"] == "ollama"
+    assert "Latest saved reply." not in resp2.text
+
+    # GET must not insert any new audit records
+    with psycopg.connect(customer_env["dsn"], connect_timeout=5) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM audit_log;")
+            assert cur.fetchone()[0] == 6
 
 
 # --- 5-8: Complaint creation validation & ownership ---
@@ -274,6 +440,7 @@ def test_customer_gets_only_own_complaints(customer_env: dict) -> None:
 
 def test_submit_valid_complaint_without_photo(customer_env: dict) -> None:
     client = customer_env["client"]
+    customer_env["set_complaint_type"]("delayed")
     resp = client.post(
         "/customer/complaints",
         headers=_auth_header(customer_env["cust1_token"]),
@@ -281,7 +448,6 @@ def test_submit_valid_complaint_without_photo(customer_env: dict) -> None:
             "order_id": "920001",
             "order_item_id": "920001",
             "message": "My package arrived late.",
-            "complaint_type": "delayed",
         },
     )
     assert resp.status_code == 201
@@ -295,6 +461,8 @@ def test_submit_valid_complaint_without_photo(customer_env: dict) -> None:
     assert body["has_photo"] is False
     assert "photo_path" not in body
     assert body["created_at"].startswith("2026-12-01")
+    assert body["reply"]
+    assert body["reply_source"] == "template"
 
 
 def test_cannot_submit_complaint_for_another_customers_order(customer_env: dict) -> None:
@@ -305,7 +473,6 @@ def test_cannot_submit_complaint_for_another_customers_order(customer_env: dict)
         data={
             "order_id": "920002",
             "message": "Trying to complain about someone else's order.",
-            "complaint_type": "delayed",
         },
     )
     assert resp.status_code == 404
@@ -321,7 +488,6 @@ def test_invalid_order_item_association_rejected(customer_env: dict) -> None:
             "order_id": "920001",
             "order_item_id": "920002",
             "message": "Mismatched item.",
-            "complaint_type": "wrong_item",
         },
     )
     assert resp.status_code == 404
@@ -330,9 +496,10 @@ def test_invalid_order_item_association_rejected(customer_env: dict) -> None:
 @pytest.mark.parametrize(
     "bad_data",
     [
-        {"message": "Missing order_id", "complaint_type": "delayed"},
-        {"order_id": "920001", "complaint_type": "delayed"},
-        {"order_id": "920001", "message": "   ", "complaint_type": "delayed"},
+        {"message": "Missing order_id"},
+        {"order_id": "920001"},
+        {"order_id": "920001", "message": "   "},
+        {"order_id": "920001", "message": "Client type rejected", "complaint_type": "delayed"},
         {"order_id": "920001", "message": "Bad type", "complaint_type": "billing_error"},
     ],
 )
@@ -358,7 +525,7 @@ def test_unauthenticated_and_staff_tokens_rejected(customer_env: dict) -> None:
     assert (
         client.post(
             "/customer/complaints",
-            data={"order_id": "920001", "message": "Hello", "complaint_type": "delayed"},
+            data={"order_id": "920001", "message": "Hello"},
         ).status_code
         == 401
     )
@@ -371,7 +538,7 @@ def test_unauthenticated_and_staff_tokens_rejected(customer_env: dict) -> None:
         client.post(
             "/customer/complaints",
             headers=staff_h,
-            data={"order_id": "920001", "message": "Hello", "complaint_type": "delayed"},
+            data={"order_id": "920001", "message": "Hello"},
         ).status_code
         == 403
     )
@@ -396,6 +563,7 @@ def test_valid_jpeg_png_webp_uploads_succeed_with_safe_filename(
     expected_ext: str,
 ) -> None:
     client = customer_env["client"]
+    customer_env["set_complaint_type"]("damaged")
     resp = client.post(
         "/customer/complaints",
         headers=_auth_header(customer_env["cust1_token"]),
@@ -403,7 +571,6 @@ def test_valid_jpeg_png_webp_uploads_succeed_with_safe_filename(
             "order_id": "920001",
             "order_item_id": "920001",
             "message": "Item arrived damaged.",
-            "complaint_type": "damaged",
         },
         files={"photo": (client_name, content, mime)},
     )
@@ -428,6 +595,7 @@ def test_valid_jpeg_png_webp_uploads_succeed_with_safe_filename(
 
 def test_exact_5mb_valid_png_accepted(customer_env: dict) -> None:
     client = customer_env["client"]
+    customer_env["set_complaint_type"]("damaged")
     exact_5mb = _make_png_exact_size(uploads_module.MAX_PHOTO_BYTES)
     resp = client.post(
         "/customer/complaints",
@@ -436,7 +604,6 @@ def test_exact_5mb_valid_png_accepted(customer_env: dict) -> None:
             "order_id": "920001",
             "order_item_id": "920001",
             "message": "Exact 5 MB valid photo.",
-            "complaint_type": "damaged",
         },
         files={"photo": ("exact_5mb.png", exact_5mb, "image/png")},
     )
@@ -457,7 +624,6 @@ def test_oversized_upload_rejected(customer_env: dict) -> None:
         data={
             "order_id": "920001",
             "message": "Too large photo.",
-            "complaint_type": "damaged",
         },
         files={"photo": ("huge.png", oversized, "image/png")},
     )
@@ -474,7 +640,6 @@ def test_image_exceeding_25_million_pixels_rejected(customer_env: dict) -> None:
         data={
             "order_id": "920001",
             "message": "Excessive pixel dimensions.",
-            "complaint_type": "damaged",
         },
         files={"photo": ("bomb.png", huge_dims_png, "image/png")},
     )
@@ -514,7 +679,6 @@ def test_unsupported_spoofed_malformed_and_empty_uploads_rejected(
         data={
             "order_id": "920001",
             "message": "Bad upload test.",
-            "complaint_type": "damaged",
         },
         files={"photo": (name, content, mime)},
     )
@@ -529,14 +693,15 @@ def test_failed_db_insert_removes_uploaded_file(
     customer_env: dict,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from backend.app.api import customer as customer_api
+    from backend.app.ai import workflow as workflow_module
 
     def boom(*args, **kwargs):
         raise psycopg.OperationalError("simulated db error")
 
-    monkeypatch.setattr(customer_api, "create_complaint", boom)
+    monkeypatch.setattr(workflow_module, "create_complaint", boom)
 
     client = customer_env["client"]
+    customer_env["set_complaint_type"]("damaged")
     resp = client.post(
         "/customer/complaints",
         headers=_auth_header(customer_env["cust1_token"]),
@@ -544,7 +709,6 @@ def test_failed_db_insert_removes_uploaded_file(
             "order_id": "920001",
             "order_item_id": "920001",
             "message": "Should roll back and delete file.",
-            "complaint_type": "damaged",
         },
         files={"photo": ("valid.png", _make_valid_png(), "image/png")},
     )
@@ -566,7 +730,6 @@ def test_customer_id_override_rejected(customer_env: dict) -> None:
             "customer_id": "920002",
             "order_id": "920001",
             "message": "Attempted spoofing.",
-            "complaint_type": "delayed",
         },
     )
     assert resp.status_code == 422

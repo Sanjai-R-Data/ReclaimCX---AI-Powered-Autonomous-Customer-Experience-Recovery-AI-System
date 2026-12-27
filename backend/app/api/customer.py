@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from datetime import date, datetime
 
+import anyio
 import psycopg
 from fastapi import (
     APIRouter,
@@ -18,22 +19,24 @@ from fastapi import (
 )
 from pydantic import BaseModel, ConfigDict, Field
 
+from backend.app.ai.classifier import classify_complaint
+from backend.app.ai.reply_writer import write_reply
+from backend.app.ai.workflow import (
+    ClassifierFn,
+    DbFactory,
+    ReplyWriterFn,
+    run_recovery_workflow,
+)
 from backend.app.auth.dependencies import AuthenticatedUser, require_customer
-from backend.app.db import get_db
+from backend.app.db import get_db, get_db_factory
 from backend.app.services.complaints import (
-    ALLOWED_COMPLAINT_TYPES,
     ConflictServiceError,
     OwnershipError,
     ValidationServiceError,
     confirm_complaint_resolution,
-    create_complaint,
     list_customer_complaints,
     list_customer_orders,
     verify_customer_order_and_item,
-)
-from backend.app.services.recovery import (
-    evaluate_and_persist_complaint,
-    lock_order_and_item,
 )
 from backend.app.services.uploads import (
     StoredPhoto,
@@ -76,6 +79,18 @@ class ComplaintResponse(BaseModel):
     urgency: str | None
     status: str
     created_at: datetime
+    reply: str | None = None
+    reply_source: str | None = None
+
+
+def get_classifier() -> ClassifierFn:
+    """FastAPI dependency returning the complaint classifier (override in tests)."""
+    return classify_complaint
+
+
+def get_reply_writer() -> ReplyWriterFn:
+    """FastAPI dependency returning the reply writer (override in tests)."""
+    return write_reply
 
 
 class ComplaintConfirmationRequest(BaseModel):
@@ -120,18 +135,24 @@ async def submit_complaint(
     request: Request,
     order_id: int = Form(..., gt=0),
     message: str = Form(..., min_length=1, max_length=2000),
-    complaint_type: str = Form(...),
     order_item_id: int | None = Form(default=None, gt=0),
     photo: UploadFile | None = File(default=None),
     user: AuthenticatedUser = Depends(require_customer),
-    conn: psycopg.Connection = Depends(get_db),
+    conn_factory: DbFactory = Depends(get_db_factory),
+    classifier: ClassifierFn = Depends(get_classifier),
+    reply_writer: ReplyWriterFn = Depends(get_reply_writer),
 ) -> dict:
-    # Reject attempts to supply/override customer identity in the request body
+    # Reject attempts to supply/override customer identity or complaint classification
     form = await request.form()
     if "customer_id" in form:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="customer_id cannot be supplied by the client.",
+        )
+    if "complaint_type" in form:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="complaint_type cannot be supplied by the client.",
         )
 
     cleaned_message = message.strip()
@@ -141,24 +162,16 @@ async def submit_complaint(
             detail="Complaint message must not be empty.",
         )
 
-    normalized_type = complaint_type.strip().lower()
-    if normalized_type not in ALLOWED_COMPLAINT_TYPES:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=(
-                "complaint_type must be one of: delayed, damaged, missing_item, "
-                "wrong_item, refund_delay, unclear."
-            ),
-        )
-
-    # Verify order & item ownership BEFORE writing any photo to disk
+    # Pre-check order & item ownership in a short connection closed BEFORE I/O & Ollama
     try:
-        verify_customer_order_and_item(
-            conn,
-            customer_id=user.id,
-            order_id=order_id,
-            order_item_id=order_item_id,
-        )
+        with conn_factory() as pre_conn:
+            verify_customer_order_and_item(
+                pre_conn,
+                customer_id=user.id,
+                order_id=order_id,
+                order_item_id=order_item_id,
+            )
+            pre_conn.rollback()
     except OwnershipError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -182,29 +195,20 @@ async def submit_complaint(
             await photo.close()
 
     try:
-        lock_order_and_item(
-            conn,
-            customer_id=user.id,
-            order_id=order_id,
-            order_item_id=order_item_id,
+        evaluated = await anyio.to_thread.run_sync(
+            lambda: run_recovery_workflow(
+                customer_id=user.id,
+                order_id=order_id,
+                order_item_id=order_item_id,
+                message=cleaned_message,
+                photo_path=stored_photo.relative_path if stored_photo is not None else None,
+                has_photo=stored_photo is not None,
+                conn_factory=conn_factory,
+                classifier_fn=classifier,
+                reply_writer_fn=reply_writer,
+            )
         )
-        created = create_complaint(
-            conn,
-            customer_id=user.id,
-            order_id=order_id,
-            order_item_id=order_item_id,
-            message=cleaned_message,
-            complaint_type=normalized_type,
-            photo_path=stored_photo.relative_path if stored_photo is not None else None,
-        )
-        evaluated = evaluate_and_persist_complaint(
-            conn,
-            complaint=created,
-            customer_id=user.id,
-        )
-        conn.commit()
     except (ValidationServiceError, OwnershipError) as exc:
-        conn.rollback()
         remove_stored_photo(stored_photo.absolute_path if stored_photo is not None else None)
         code = (
             status.HTTP_404_NOT_FOUND
@@ -213,7 +217,6 @@ async def submit_complaint(
         )
         raise HTTPException(status_code=code, detail=str(exc)) from exc
     except psycopg.Error as exc:
-        conn.rollback()
         remove_stored_photo(stored_photo.absolute_path if stored_photo is not None else None)
         logger.warning(
             "Complaint submission failed (error_type=%s, sqlstate=%s)",
@@ -225,7 +228,6 @@ async def submit_complaint(
             detail="Could not save complaint.",
         ) from exc
     except Exception:
-        conn.rollback()
         remove_stored_photo(stored_photo.absolute_path if stored_photo is not None else None)
         raise
 

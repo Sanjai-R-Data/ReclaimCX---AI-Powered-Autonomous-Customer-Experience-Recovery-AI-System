@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import secrets
 from collections.abc import Iterator
+from contextlib import contextmanager
 from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
@@ -20,9 +21,17 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from pydantic import SecretStr
 
+from backend.app.ai.classifier import ClassificationOutcome, ClassificationResult
+from backend.app.ai.reply_writer import (
+    VERIFICATION_PHRASE,
+    ReplyContext,
+    ReplyOutcome,
+    build_template_reply,
+)
+from backend.app.api.customer import get_classifier, get_reply_writer
 from backend.app.auth import hash_password
 from backend.app.config import settings
-from backend.app.db import get_db
+from backend.app.db import get_db, get_db_factory
 from backend.app.main import app
 
 
@@ -75,6 +84,47 @@ def e2e_env(
             raise
         finally:
             conn.close()
+
+    @contextmanager
+    def override_conn_ctx() -> Iterator[psycopg.Connection]:
+        conn = psycopg.connect(test_db_dsn, connect_timeout=5, autocommit=False)
+        try:
+            yield conn
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def override_get_db_factory():
+        return override_conn_ctx
+
+    classifier_state = {"type": "wrong_item"}
+
+    def stub_classifier(message: str) -> ClassificationOutcome:
+        return ClassificationOutcome(
+            result=ClassificationResult(
+                complaint_type=classifier_state["type"],
+                sentiment="negative",
+                urgency="medium",
+            ),
+            classification_source="ollama",
+            fallback_used=False,
+        )
+
+    def stub_reply_writer(ctx: ReplyContext) -> ReplyOutcome:
+        text = build_template_reply(ctx)
+        return ReplyOutcome(
+            reply=text,
+            reply_source="template",
+            fallback_used=False,
+            fallback_reason=None,
+            verification_prompt_included=(VERIFICATION_PHRASE in text),
+            complaint_status=ctx.complaint_status,
+            action_refs=tuple(
+                {"action_type": a.action_type, "status": a.status} for a in ctx.actions
+            ),
+        )
 
     with psycopg.connect(test_db_dsn, connect_timeout=5, autocommit=False) as conn:
         with conn.cursor() as cur:
@@ -135,14 +185,21 @@ def e2e_env(
         conn.commit()
 
     app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_db_factory] = override_get_db_factory
+    app.dependency_overrides[get_classifier] = lambda: stub_classifier
+    app.dependency_overrides[get_reply_writer] = lambda: stub_reply_writer
     try:
         yield {
             "client": TestClient(app),
             "dsn": test_db_dsn,
             "upload_dir": upload_dir,
+            "set_complaint_type": lambda t: classifier_state.__setitem__("type", t),
         }
     finally:
         app.dependency_overrides.pop(get_db, None)
+        app.dependency_overrides.pop(get_db_factory, None)
+        app.dependency_overrides.pop(get_classifier, None)
+        app.dependency_overrides.pop(get_reply_writer, None)
         with psycopg.connect(test_db_dsn, connect_timeout=5, autocommit=False) as conn:
             with conn.cursor() as cur:
                 cur.execute("DELETE FROM audit_log;")
@@ -204,6 +261,7 @@ def test_workflow_a_successful_automatic_recovery(e2e_env: dict) -> None:
     assert orders.status_code == 200
     assert orders.json()[0]["id"] == 970001
 
+    e2e_env["set_complaint_type"]("wrong_item")
     sub = client.post(
         "/customer/complaints",
         headers=_auth(cust_token),
@@ -211,7 +269,6 @@ def test_workflow_a_successful_automatic_recovery(e2e_env: dict) -> None:
             "order_id": "970001",
             "order_item_id": "970001",
             "message": "Wrong USB-C dock delivered.",
-            "complaint_type": "wrong_item",
         },
     )
     assert sub.status_code == 201
@@ -232,6 +289,7 @@ def test_workflow_a_successful_automatic_recovery(e2e_env: dict) -> None:
         "policy_decided",
         "recovery_actions_persisted",
         "action_executed",
+        "reply_generated",
         "customer_confirmed_resolution",
     ]
     with psycopg.connect(e2e_env["dsn"], connect_timeout=5) as conn:
@@ -252,6 +310,7 @@ def test_workflow_b_human_review_and_approval(e2e_env: dict) -> None:
     staff_token = _login(client, "staff", "e2e_staff@example.invalid")
     png_bytes = _make_valid_png()
 
+    e2e_env["set_complaint_type"]("damaged")
     sub = client.post(
         "/customer/complaints",
         headers=_auth(cust_token),
@@ -259,7 +318,6 @@ def test_workflow_b_human_review_and_approval(e2e_env: dict) -> None:
             "order_id": "970001",
             "order_item_id": "970001",
             "message": "Dock casing arrived cracked.",
-            "complaint_type": "damaged",
         },
         files={"photo": ("cracked.png", png_bytes, "image/png")},
     )
@@ -292,6 +350,7 @@ def test_workflow_b_human_review_and_approval(e2e_env: dict) -> None:
         "policy_facts_loaded",
         "policy_decided",
         "recovery_actions_persisted",
+        "reply_generated",
         "staff_action_approved",
         "action_executed",
     ]
@@ -308,6 +367,7 @@ def test_workflow_c_rejected_action(e2e_env: dict) -> None:
     cust_token = _login(client, "customer", "e2e_cust@example.invalid")
     staff_token = _login(client, "staff", "e2e_staff@example.invalid")
 
+    e2e_env["set_complaint_type"]("damaged")
     sub = client.post(
         "/customer/complaints",
         headers=_auth(cust_token),
@@ -315,7 +375,6 @@ def test_workflow_c_rejected_action(e2e_env: dict) -> None:
             "order_id": "970001",
             "order_item_id": "970001",
             "message": "Small scratch on dock.",
-            "complaint_type": "damaged",
         },
         files={"photo": ("scratch.png", _make_valid_png(), "image/png")},
     )
@@ -339,6 +398,7 @@ def test_workflow_c_rejected_action(e2e_env: dict) -> None:
         "policy_facts_loaded",
         "policy_decided",
         "recovery_actions_persisted",
+        "reply_generated",
         "staff_action_rejected",
     ]
     with psycopg.connect(e2e_env["dsn"], connect_timeout=5) as conn:
@@ -355,6 +415,7 @@ def test_workflow_d_manual_override_then_approve(e2e_env: dict) -> None:
     staff_token = _login(client, "staff", "e2e_staff@example.invalid")
 
     # Damaged without photo -> awaiting_human with 0 proposed actions
+    e2e_env["set_complaint_type"]("damaged")
     sub = client.post(
         "/customer/complaints",
         headers=_auth(cust_token),
@@ -362,7 +423,6 @@ def test_workflow_d_manual_override_then_approve(e2e_env: dict) -> None:
             "order_id": "970001",
             "order_item_id": "970001",
             "message": "Dock port is loose, no photo available.",
-            "complaint_type": "damaged",
         },
     )
     assert sub.status_code == 201
@@ -401,6 +461,7 @@ def test_workflow_d_manual_override_then_approve(e2e_env: dict) -> None:
         "policy_facts_loaded",
         "policy_decided",
         "recovery_actions_persisted",
+        "reply_generated",
         "staff_override_created",
         "staff_action_approved",
         "action_executed",
@@ -416,6 +477,7 @@ def test_workflow_e_unsuccessful_recovery_reopens_to_staff_queue(e2e_env: dict) 
     cust_token = _login(client, "customer", "e2e_cust@example.invalid")
     staff_token = _login(client, "staff", "e2e_staff@example.invalid")
 
+    e2e_env["set_complaint_type"]("wrong_item")
     sub = client.post(
         "/customer/complaints",
         headers=_auth(cust_token),
@@ -423,7 +485,6 @@ def test_workflow_e_unsuccessful_recovery_reopens_to_staff_queue(e2e_env: dict) 
             "order_id": "970001",
             "order_item_id": "970001",
             "message": "Wrong dock shipped.",
-            "complaint_type": "wrong_item",
         },
     )
     assert sub.status_code == 201
@@ -448,6 +509,7 @@ def test_workflow_e_unsuccessful_recovery_reopens_to_staff_queue(e2e_env: dict) 
         "policy_decided",
         "recovery_actions_persisted",
         "action_executed",
+        "reply_generated",
         "customer_reported_unresolved",
     ]
     with psycopg.connect(e2e_env["dsn"], connect_timeout=5) as conn:
@@ -472,13 +534,13 @@ def test_workflow_f_delayed_delivery_end_to_end(e2e_env: dict) -> None:
     assert orders.status_code == 200
     assert orders.json()[0]["id"] == 970001
 
+    e2e_env["set_complaint_type"]("delayed")
     sub = client.post(
         "/customer/complaints",
         headers=_auth(cust_token),
         data={
             "order_id": "970001",
             "message": "My order arrived four days late.",
-            "complaint_type": "delayed",
         },
     )
     assert sub.status_code == 201
@@ -500,6 +562,7 @@ def test_workflow_f_delayed_delivery_end_to_end(e2e_env: dict) -> None:
         "recovery_actions_persisted",
         "action_executed",
         "action_executed",
+        "reply_generated",
         "customer_confirmed_resolution",
     ]
     with psycopg.connect(e2e_env["dsn"], connect_timeout=5) as conn:
@@ -527,6 +590,7 @@ def test_workflow_g_missing_item_requires_human_then_reships(e2e_env: dict) -> N
     orders = client.get("/customer/orders", headers=_auth(cust_token))
     assert orders.status_code == 200
 
+    e2e_env["set_complaint_type"]("missing_item")
     sub = client.post(
         "/customer/complaints",
         headers=_auth(cust_token),
@@ -534,7 +598,6 @@ def test_workflow_g_missing_item_requires_human_then_reships(e2e_env: dict) -> N
             "order_id": "970001",
             "order_item_id": "970001",
             "message": "The USB-C dock was missing from the box.",
-            "complaint_type": "missing_item",
         },
     )
     assert sub.status_code == 201
@@ -573,6 +636,7 @@ def test_workflow_g_missing_item_requires_human_then_reships(e2e_env: dict) -> N
         "policy_facts_loaded",
         "policy_decided",
         "recovery_actions_persisted",
+        "reply_generated",
         "staff_action_approved",
         "action_executed",
         "customer_confirmed_resolution",
@@ -632,13 +696,13 @@ def test_workflow_h_refund_delay_and_safeguards(e2e_env: dict) -> None:
     assert orders.status_code == 200
     assert 970002 in [o["id"] for o in orders.json()]
 
+    e2e_env["set_complaint_type"]("refund_delay")
     sub1 = client.post(
         "/customer/complaints",
         headers=_auth(cust_token),
         data={
             "order_id": "970002",
             "message": "My refund has been pending for 11 days.",
-            "complaint_type": "refund_delay",
         },
     )
     assert sub1.status_code == 201
@@ -660,7 +724,6 @@ def test_workflow_h_refund_delay_and_safeguards(e2e_env: dict) -> None:
         data={
             "order_id": "970003",
             "message": "Large refund pending for 11 days.",
-            "complaint_type": "refund_delay",
         },
     )
     assert sub2.status_code == 201
@@ -674,7 +737,6 @@ def test_workflow_h_refund_delay_and_safeguards(e2e_env: dict) -> None:
         data={
             "order_id": "970004",
             "message": "Refund issue on order with failed retry.",
-            "complaint_type": "refund_delay",
         },
     )
     assert sub3.status_code == 201
@@ -716,5 +778,6 @@ def test_workflow_h_refund_delay_and_safeguards(e2e_env: dict) -> None:
         "policy_decided",
         "recovery_actions_persisted",
         "action_executed",
+        "reply_generated",
         "customer_confirmed_resolution",
     ]

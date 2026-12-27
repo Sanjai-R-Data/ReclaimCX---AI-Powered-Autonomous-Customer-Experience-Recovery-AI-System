@@ -294,6 +294,7 @@ def evaluate_and_persist_complaint(
     *,
     complaint: dict[str, Any],
     customer_id: int,
+    classification_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run duplicate guard, load_facts(), decide(), persist decision, and audit.
 
@@ -310,17 +311,20 @@ def evaluate_and_persist_complaint(
     complaint_date = created_at.astimezone(timezone.utc).date()
 
     # Audit 1: complaint_submitted
+    submitted_details: dict[str, Any] = {
+        "order_id": order_id,
+        "order_item_id": order_item_id,
+        "complaint_type": complaint_type,
+        "has_photo": has_photo,
+        "complaint_date": complaint_date.isoformat(),
+    }
+    if classification_meta:
+        submitted_details.update(classification_meta)
     _write_audit_log(
         conn,
         complaint_id=complaint_id,
         step="complaint_submitted",
-        details={
-            "order_id": order_id,
-            "order_item_id": order_item_id,
-            "complaint_type": complaint_type,
-            "has_photo": has_photo,
-            "complaint_date": complaint_date.isoformat(),
-        },
+        details=submitted_details,
         created_at=created_at,
     )
 

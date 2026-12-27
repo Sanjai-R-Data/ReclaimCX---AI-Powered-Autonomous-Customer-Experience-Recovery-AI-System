@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import secrets
 from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 
 import jwt
 import psycopg
 import pytest
 from fastapi import Depends, FastAPI
+from fastapi.security import HTTPAuthorizationCredentials
 from fastapi.testclient import TestClient
 from pydantic import SecretStr, ValidationError
 
@@ -28,8 +30,9 @@ from backend.app.auth import (
     require_staff,
     verify_password,
 )
+from backend.app.auth.dependencies import get_current_user
 from backend.app.config import Settings, settings
-from backend.app.db import get_db
+from backend.app.db import get_db, get_db_factory
 from backend.app.main import app
 
 
@@ -64,6 +67,24 @@ def test_db_tx() -> Iterator[psycopg.Connection]:
         conn.close()
 
 
+class _SavepointLookupConn:
+    """Expose uncommitted fixture rows to short-lived auth lookups without rolling back the outer tx."""
+
+    def __init__(self, conn: psycopg.Connection) -> None:
+        self._conn = conn
+        self._sp_name = "auth_lookup_sp"
+        with self._conn.cursor() as cur:
+            cur.execute(f"SAVEPOINT {self._sp_name};")
+
+    def cursor(self, *args, **kwargs):
+        return self._conn.cursor(*args, **kwargs)
+
+    def rollback(self) -> None:
+        with self._conn.cursor() as cur:
+            cur.execute(f"ROLLBACK TO SAVEPOINT {self._sp_name};")
+            cur.execute(f"RELEASE SAVEPOINT {self._sp_name};")
+
+
 @pytest.fixture
 def auth_client(
     test_db_tx: psycopg.Connection,
@@ -72,11 +93,17 @@ def auth_client(
     def override_get_db() -> Iterator[psycopg.Connection]:
         yield test_db_tx
 
+    @contextmanager
+    def override_conn_ctx() -> Iterator[_SavepointLookupConn]:
+        yield _SavepointLookupConn(test_db_tx)
+
     app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_db_factory] = lambda: override_conn_ctx
     try:
         yield TestClient(app)
     finally:
         app.dependency_overrides.pop(get_db, None)
+        app.dependency_overrides.pop(get_db_factory, None)
 
 
 def _seed_auth_users(conn: psycopg.Connection, *, customer_pw: str, staff_pw: str) -> dict:
@@ -487,7 +514,12 @@ def test_customer_and_staff_role_separation(
     def override_get_db() -> Iterator[psycopg.Connection]:
         yield test_db_tx
 
+    @contextmanager
+    def override_conn_ctx() -> Iterator[_SavepointLookupConn]:
+        yield _SavepointLookupConn(test_db_tx)
+
     probe.dependency_overrides[get_db] = override_get_db
+    probe.dependency_overrides[get_db_factory] = lambda: override_conn_ctx
 
     @probe.get("/only-customer")
     def only_customer(user: AuthenticatedUser = Depends(require_customer)) -> dict:
@@ -542,3 +574,74 @@ def test_get_db_rolls_back_on_error_and_closes(monkeypatch: pytest.MonkeyPatch) 
         gen.throw(RuntimeError("boom"))
 
     assert events == ["connect", "rollback", "close"]
+
+
+def test_get_current_user_rolls_back_and_closes_before_returning(jwt_secret: str) -> None:
+    events: list[str] = []
+
+    class FakeCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def execute(self, sql: str, params: tuple) -> None:
+            events.append("execute")
+
+        def fetchone(self) -> tuple:
+            events.append("fetchone")
+            return (42, "user@example.com", "Test User")
+
+    class FakeConn:
+        def cursor(self) -> FakeCursor:
+            return FakeCursor()
+
+        def rollback(self) -> None:
+            events.append("rollback")
+
+        def close(self) -> None:
+            events.append("close")
+
+    @contextmanager
+    def fake_factory():
+        events.append("open")
+        conn = FakeConn()
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    token = create_access_token(user_id=42, role="customer", email="user@example.com")
+    creds = HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
+    user = get_current_user(credentials=creds, conn_factory=fake_factory)
+    events.append("returned")
+
+    assert user == AuthenticatedUser(
+        id=42,
+        role="customer",
+        email="user@example.com",
+        name="Test User",
+    )
+    assert events == ["open", "execute", "fetchone", "rollback", "close", "returned"]
+
+
+def test_get_current_user_skips_db_for_missing_or_invalid_token(jwt_secret: str) -> None:
+    opened = {"count": 0}
+
+    @contextmanager
+    def counting_factory():
+        opened["count"] += 1
+        raise AssertionError("DB connection should not be opened for invalid/missing token")
+        yield  # pragma: no cover
+
+    with pytest.raises(Exception) as exc1:
+        get_current_user(credentials=None, conn_factory=counting_factory)
+    assert exc1.value.status_code == 401
+
+    bad_creds = HTTPAuthorizationCredentials(scheme="Bearer", credentials="not-a-jwt")
+    with pytest.raises(Exception) as exc2:
+        get_current_user(credentials=bad_creds, conn_factory=counting_factory)
+    assert exc2.value.status_code == 401
+
+    assert opened["count"] == 0

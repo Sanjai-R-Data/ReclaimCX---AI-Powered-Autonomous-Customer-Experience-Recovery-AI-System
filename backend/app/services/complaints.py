@@ -18,6 +18,8 @@ from backend.app.config import settings
 ALLOWED_COMPLAINT_TYPES = frozenset(
     {"delayed", "damaged", "missing_item", "wrong_item", "refund_delay", "unclear"}
 )
+ALLOWED_SENTIMENTS = frozenset({"positive", "neutral", "negative"})
+ALLOWED_URGENCIES = frozenset({"low", "medium", "high"})
 ALLOWED_CONFIRMATION_OUTCOMES = frozenset({"confirmed", "not_resolved"})
 
 
@@ -100,24 +102,36 @@ def list_customer_orders(conn: psycopg.Connection, customer_id: int) -> list[dic
 
 
 def list_customer_complaints(conn: psycopg.Connection, customer_id: int) -> list[dict[str, Any]]:
-    """Return complaints belonging strictly to customer_id."""
+    """Return complaints belonging strictly to customer_id with latest saved reply."""
     with conn.cursor() as cur:
         cur.execute(
             """
             SELECT
-                id,
-                order_id,
-                order_item_id,
-                message,
-                photo_path,
-                complaint_type,
-                sentiment,
-                urgency,
-                status,
-                created_at
-            FROM complaints
-            WHERE customer_id = %s
-            ORDER BY created_at DESC, id DESC;
+                c.id,
+                c.order_id,
+                c.order_item_id,
+                c.message,
+                c.photo_path,
+                c.complaint_type,
+                c.sentiment,
+                c.urgency,
+                c.status,
+                c.created_at,
+                rg.reply,
+                rg.reply_source
+            FROM complaints c
+            LEFT JOIN LATERAL (
+                SELECT
+                    a.details->>'reply' AS reply,
+                    a.details->>'reply_source' AS reply_source
+                FROM audit_log a
+                WHERE a.complaint_id = c.id
+                  AND a.step = 'reply_generated'
+                ORDER BY a.created_at DESC, a.id DESC
+                LIMIT 1
+            ) rg ON TRUE
+            WHERE c.customer_id = %s
+            ORDER BY c.created_at DESC, c.id DESC;
             """,
             (customer_id,),
         )
@@ -135,6 +149,8 @@ def list_customer_complaints(conn: psycopg.Connection, customer_id: int) -> list
             "urgency": urgency,
             "status": status,
             "created_at": created_at,
+            "reply": reply,
+            "reply_source": reply_source,
         }
         for (
             cid,
@@ -147,6 +163,8 @@ def list_customer_complaints(conn: psycopg.Connection, customer_id: int) -> list
             urgency,
             status,
             created_at,
+            reply,
+            reply_source,
         ) in rows
     ]
 
@@ -191,6 +209,8 @@ def create_complaint(
     message: str,
     complaint_type: str,
     photo_path: str | None,
+    sentiment: str | None = None,
+    urgency: str | None = None,
 ) -> dict[str, Any]:
     """Insert a new complaint row with initial status 'open' (no policy decision yet).
 
@@ -208,6 +228,18 @@ def create_complaint(
         raise ValidationServiceError(
             "complaint_type must be one of: delayed, damaged, missing_item, wrong_item, refund_delay, unclear."
         )
+
+    normalized_sentiment: str | None = None
+    if sentiment is not None:
+        normalized_sentiment = sentiment.strip().lower()
+        if normalized_sentiment not in ALLOWED_SENTIMENTS:
+            raise ValidationServiceError("sentiment must be one of: positive, neutral, negative.")
+
+    normalized_urgency: str | None = None
+    if urgency is not None:
+        normalized_urgency = urgency.strip().lower()
+        if normalized_urgency not in ALLOWED_URGENCIES:
+            raise ValidationServiceError("urgency must be one of: low, medium, high.")
 
     verify_customer_order_and_item(
         conn,
@@ -229,10 +261,12 @@ def create_complaint(
                 message,
                 photo_path,
                 complaint_type,
+                sentiment,
+                urgency,
                 status,
                 created_at
             )
-            VALUES (%s, %s, %s, %s, %s, %s, 'open', %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'open', %s)
             RETURNING
                 id,
                 order_id,
@@ -252,6 +286,8 @@ def create_complaint(
                 cleaned_message,
                 photo_path,
                 normalized_type,
+                normalized_sentiment,
+                normalized_urgency,
                 created_at,
             ),
         )

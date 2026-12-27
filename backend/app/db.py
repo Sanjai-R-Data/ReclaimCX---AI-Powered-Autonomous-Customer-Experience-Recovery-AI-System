@@ -1,5 +1,6 @@
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 
 import psycopg
 
@@ -47,3 +48,13 @@ def get_db() -> Iterator[psycopg.Connection]:
         raise
     finally:
         conn.close()
+
+
+def get_db_factory() -> Callable[[], AbstractContextManager[psycopg.Connection]]:
+    """Return a factory opening short-lived caller-owned DB connections on demand."""
+
+    @contextmanager
+    def _open_connection() -> Iterator[psycopg.Connection]:
+        yield from get_db()
+
+    return _open_connection
