@@ -35,6 +35,9 @@ class Settings(BaseSettings):
 
     eval_reference_date: str = "2026-12-01"
     app_today_override: str | None = Field(default=None, validation_alias="APP_TODAY")
+    upload_dir: Path = Field(
+        default_factory=lambda: Path(__file__).resolve().parents[2] / "uploads" / "complaints"
+    )
 
     @field_validator("jwt_algorithm")
     @classmethod

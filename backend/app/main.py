@@ -2,15 +2,29 @@ import logging
 
 import httpx
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from backend.app.api.auth import router as auth_router
+from backend.app.api.customer import router as customer_router
+from backend.app.api.staff import router as staff_router
 from backend.app.config import settings
 from backend.app.db import check_db_connection
 
 logger = logging.getLogger(__name__)
 
+ALLOWED_CORS_ORIGINS = ["http://localhost:5173"]
+
 app = FastAPI(title="Autonomous Customer Experience Recovery", version="0.1.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_CORS_ORIGINS,
+    allow_credentials=False,  # Bearer JWT in Authorization header (no cookies)
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
+)
 app.include_router(auth_router)
+app.include_router(customer_router)
+app.include_router(staff_router)
 
 
 @app.get("/health")
