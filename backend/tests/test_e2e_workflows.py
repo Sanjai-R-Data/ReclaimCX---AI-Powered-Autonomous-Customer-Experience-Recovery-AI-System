@@ -147,9 +147,9 @@ def e2e_env(
             with conn.cursor() as cur:
                 cur.execute("DELETE FROM audit_log;")
                 cur.execute("DELETE FROM feedback;")
+                cur.execute("DELETE FROM refunds;")
                 cur.execute("DELETE FROM recovery_actions;")
                 cur.execute("DELETE FROM complaints;")
-                cur.execute("DELETE FROM refunds;")
                 cur.execute("DELETE FROM payments;")
                 cur.execute("DELETE FROM order_items;")
                 cur.execute("DELETE FROM orders;")
@@ -681,7 +681,8 @@ def test_workflow_h_refund_delay_and_safeguards(e2e_env: dict) -> None:
     cid3 = sub3.json()["id"]
     assert sub3.json()["status"] == "awaiting_human"
 
-    # Manual refund override on order 970004 with failed payment must still be blocked by Stage 4 executor
+    # Manual refund override on order 970004 with failed payment MUST be blocked
+    # without explicit staff acknowledgement of failed payment ID 970004 (Phase 1 Req A)
     ov = client.post(
         f"/staff/cases/{cid3}/override",
         headers=_auth(staff_token),
@@ -693,10 +694,8 @@ def test_workflow_h_refund_delay_and_safeguards(e2e_env: dict) -> None:
         headers=_auth(staff_token),
         json={"reason": "Should be blocked by failed-payment rule."},
     )
-    assert ov_app.status_code == 200
-    assert ov_app.json()["action_status"] == "failed"
-    assert ov_app.json()["executed"] is False
-    assert ov_app.json()["complaint_status"] == "awaiting_human"
+    assert ov_app.status_code == 409
+    assert "970004" in ov_app.json()["detail"]
 
     # Sub-case H4: Cumulative refund guard on order 970002 (existing 1200.00 pending on 1200.00 payment)
     # Use a manual refund override on a reopened complaint? Already resolved; verify total refunds untouched!

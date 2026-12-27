@@ -135,6 +135,7 @@ def _execute_refund(
     order_id: int,
     amount: Decimal | None,
     created_at: datetime,
+    acknowledged_failed_payment_ids: frozenset[int] | None = None,
 ) -> ExecutionResult:
     if amount is None or not isinstance(amount, Decimal) or not amount.is_finite() or amount <= Decimal("0"):
         return _fail_business_precondition(
@@ -146,8 +147,27 @@ def _execute_refund(
             created_at=created_at,
         )
 
-    # Guard against duplicate refund creation for this recovery action
+    # Guard against duplicate refund creation for this recovery action (column + audit)
     with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id
+            FROM refunds
+            WHERE recovery_action_id = %s
+            LIMIT 1;
+            """,
+            (action_id,),
+        )
+        if cur.fetchone() is not None:
+            return _fail_business_precondition(
+                conn,
+                action_id=action_id,
+                complaint_id=complaint_id,
+                action_type="refund",
+                message="A refund is already linked to this recovery action.",
+                created_at=created_at,
+            )
+
         cur.execute(
             """
             SELECT details->>'refund_id'
@@ -192,14 +212,51 @@ def _execute_refund(
             message="No payment record found for this order.",
             created_at=created_at,
         )
-    if any(p_status == "failed" for _, _, p_status in payments):
+
+    current_failed_ids = frozenset(pid for pid, _, p_status in payments if p_status == "failed")
+    if current_failed_ids:
+        if acknowledged_failed_payment_ids is None:
+            return _fail_business_precondition(
+                conn,
+                action_id=action_id,
+                complaint_id=complaint_id,
+                action_type="refund",
+                message="Order has a failed payment record; cannot execute simulated refund.",
+                created_at=created_at,
+                extra_details={"current_failed_payment_ids": sorted(current_failed_ids)},
+            )
+        if acknowledged_failed_payment_ids != current_failed_ids:
+            return _fail_business_precondition(
+                conn,
+                action_id=action_id,
+                complaint_id=complaint_id,
+                action_type="refund",
+                message=(
+                    "Failed payment records do not match staff acknowledgement; "
+                    "fresh staff revalidation is required."
+                ),
+                created_at=created_at,
+                extra_details={
+                    "current_failed_payment_ids": sorted(current_failed_ids),
+                    "acknowledged_failed_payment_ids": sorted(acknowledged_failed_payment_ids),
+                },
+            )
+    elif acknowledged_failed_payment_ids:
+        # Staff acknowledged failed payment(s) that are no longer failed/present
         return _fail_business_precondition(
             conn,
             action_id=action_id,
             complaint_id=complaint_id,
             action_type="refund",
-            message="Order has a failed payment record; cannot execute simulated refund.",
+            message=(
+                "Payment state changed since staff acknowledgement; "
+                "fresh staff revalidation is required."
+            ),
             created_at=created_at,
+            extra_details={
+                "current_failed_payment_ids": [],
+                "acknowledged_failed_payment_ids": sorted(acknowledged_failed_payment_ids),
+            },
         )
     paid_payments = [(pid, p_amt) for pid, p_amt, p_status in payments if p_status == "paid"]
     if len(paid_payments) != 1:
@@ -262,32 +319,54 @@ def _execute_refund(
             },
         )
 
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            INSERT INTO refunds (payment_id, amount, status, requested_at, completed_at)
-            VALUES (%s, %s, 'completed', %s, %s)
-            RETURNING id;
-            """,
-            (payment_id, amount, created_at, created_at),
+    try:
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO refunds (
+                        payment_id,
+                        amount,
+                        status,
+                        requested_at,
+                        completed_at,
+                        recovery_action_id
+                    )
+                    VALUES (%s, %s, 'completed', %s, %s, %s)
+                    RETURNING id;
+                    """,
+                    (payment_id, amount, created_at, created_at, action_id),
+                )
+                refund_id = cur.fetchone()[0]
+    except psycopg.errors.UniqueViolation:
+        return _fail_business_precondition(
+            conn,
+            action_id=action_id,
+            complaint_id=complaint_id,
+            action_type="refund",
+            message="A refund is already linked to this recovery action.",
+            created_at=created_at,
         )
-        refund_id = cur.fetchone()[0]
 
     _mark_action_status(conn, action_id=action_id, new_status="done")
     message = f"Simulated refund #{refund_id} of ₹{amount:.2f} completed."
+    audit_details: dict[str, Any] = {
+        "action_id": action_id,
+        "action_type": "refund",
+        "status": "done",
+        "simulated": True,
+        "payment_id": payment_id,
+        "refund_id": refund_id,
+        "recovery_action_id": action_id,
+        "amount": _format_decimal(amount),
+    }
+    if current_failed_ids:
+        audit_details["acknowledged_failed_payment_ids"] = sorted(current_failed_ids)
     _write_audit(
         conn,
         complaint_id=complaint_id,
         step="action_executed",
-        details={
-            "action_id": action_id,
-            "action_type": "refund",
-            "status": "done",
-            "simulated": True,
-            "payment_id": payment_id,
-            "refund_id": refund_id,
-            "amount": _format_decimal(amount),
-        },
+        details=audit_details,
         created_at=created_at,
     )
     return ExecutionResult(
@@ -494,6 +573,7 @@ def execute_recovery_action(
     *,
     action_id: int,
     executed_at: datetime | None = None,
+    acknowledged_failed_payment_ids: frozenset[int] | None = None,
 ) -> ExecutionResult:
     """Execute one 'approved' recovery action safely inside caller's transaction.
 
@@ -596,6 +676,7 @@ def execute_recovery_action(
             order_id=order_id,
             amount=amount,
             created_at=ts,
+            acknowledged_failed_payment_ids=acknowledged_failed_payment_ids,
         )
     if action_type in ("replacement", "reship"):
         return _execute_inventory_action(

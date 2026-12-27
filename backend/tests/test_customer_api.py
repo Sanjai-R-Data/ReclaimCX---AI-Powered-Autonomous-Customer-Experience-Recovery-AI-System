@@ -199,9 +199,9 @@ def customer_env(
             with conn.cursor() as cur:
                 cur.execute("DELETE FROM audit_log;")
                 cur.execute("DELETE FROM feedback;")
+                cur.execute("DELETE FROM refunds;")
                 cur.execute("DELETE FROM recovery_actions;")
                 cur.execute("DELETE FROM complaints;")
-                cur.execute("DELETE FROM refunds;")
                 cur.execute("DELETE FROM payments;")
                 cur.execute("DELETE FROM order_items;")
                 cur.execute("DELETE FROM orders;")

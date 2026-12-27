@@ -30,4 +30,16 @@ When approval is needed, the system proposes the action and waits.
 
 A shipped order that has no delivery date yet is **not** a conflict.
 
+### Staff-only failed-payment exception
+
+Automatic refunds are always blocked whenever an order has a failed payment record.
+
+A staff member may approve a refund despite historical failed payment attempts only when all of the following hold:
+1. The order has exactly one `paid` payment record (no `paid` payment or multiple `paid` payments remains blocked).
+2. The staff member explicitly acknowledges every specific failed payment record ID on the order.
+3. The staff member supplies a mandatory non-empty reason.
+4. All other refund rules pass (positive finite amount, within the paid amount, cumulative pending and completed refunds not exceeding the paid amount, and idempotency).
+
+At execution time, the exact current failed payment IDs are revalidated under lock. If any new failed payment appeared or any acknowledged failed payment changed, execution is rejected and fresh staff acknowledgement is required. There is never an automatic bypass.
+
 Never reject a complaint automatically.

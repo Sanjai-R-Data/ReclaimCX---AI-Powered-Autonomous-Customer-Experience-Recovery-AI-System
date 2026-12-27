@@ -21,6 +21,7 @@ from backend.app.services.staff import (
     list_staff_cases,
     load_complaint_photo_bytes,
     reject_recovery_action,
+    review_failed_action,
 )
 
 logger = logging.getLogger(__name__)
@@ -86,6 +87,24 @@ class StaffCaseListResponse(BaseModel):
 
 class ActionDecisionRequest(BaseModel):
     reason: str = Field(..., min_length=1, max_length=1000)
+    acknowledged_failed_payment_ids: list[int] | None = None
+
+
+class FailedActionReviewRequest(BaseModel):
+    decision: str
+    reason: str = Field(..., min_length=1, max_length=1000)
+
+
+class FailedActionReviewResponse(BaseModel):
+    complaint_id: int
+    complaint_status: str
+    action_id: int
+    action_type: str
+    action_status: str
+    decision: str
+    reviewed_by: int
+    reason: str
+    reviewed_at: datetime
 
 
 class OverrideRequest(BaseModel):
@@ -198,6 +217,7 @@ def approve_action(
             staff_id=staff.id,
             staff_email=staff.email,
             reason=body.reason,
+            acknowledged_failed_payment_ids=body.acknowledged_failed_payment_ids,
         )
         conn.commit()
         return result
@@ -342,6 +362,63 @@ def override_case(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Could not create manual override.",
+        ) from exc
+    except Exception:
+        conn.rollback()
+        raise
+
+
+@router.post(
+    "/cases/{complaint_id}/actions/{action_id}/review",
+    response_model=FailedActionReviewResponse,
+)
+def review_action(
+    complaint_id: int,
+    action_id: int,
+    body: FailedActionReviewRequest,
+    staff: AuthenticatedUser = Depends(require_staff),
+    conn: psycopg.Connection = Depends(get_db),
+) -> dict:
+    try:
+        result = review_failed_action(
+            conn,
+            complaint_id=complaint_id,
+            action_id=action_id,
+            staff_id=staff.id,
+            staff_email=staff.email,
+            decision=body.decision,
+            reason=body.reason,
+        )
+        conn.commit()
+        return result
+    except StaffValidationError as exc:
+        conn.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+    except StaffNotFoundError as exc:
+        conn.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except StaffConflictError as exc:
+        conn.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except psycopg.Error as exc:
+        conn.rollback()
+        logger.warning(
+            "Staff failed-action review failed (error_type=%s, sqlstate=%s)",
+            type(exc).__name__,
+            exc.sqlstate,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Could not review failed recovery action.",
         ) from exc
     except Exception:
         conn.rollback()

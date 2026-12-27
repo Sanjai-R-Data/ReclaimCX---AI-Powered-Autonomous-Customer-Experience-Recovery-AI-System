@@ -409,6 +409,28 @@ def _load_complaint_action_meta(
     return comp[0], comp[1], comp[2]
 
 
+ALLOWED_FAILED_ACTION_REVIEWS = frozenset({"acknowledged", "dismissed"})
+
+
+def _validate_acknowledged_failed_payment_ids(
+    raw_ids: list[int] | None,
+) -> frozenset[int] | None:
+    if raw_ids is None:
+        return None
+    seen: set[int] = set()
+    for pid in raw_ids:
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            raise StaffValidationError(
+                "acknowledged_failed_payment_ids must contain positive integer payment IDs."
+            )
+        if pid in seen:
+            raise StaffValidationError(
+                f"Duplicate payment ID {pid} in acknowledged_failed_payment_ids."
+            )
+        seen.add(pid)
+    return frozenset(seen)
+
+
 def approve_recovery_action(
     conn: psycopg.Connection,
     *,
@@ -417,14 +439,18 @@ def approve_recovery_action(
     staff_id: int,
     staff_email: str,
     reason: str,
+    acknowledged_failed_payment_ids: list[int] | None = None,
 ) -> dict[str, Any]:
     """Approve one 'pending_approval' action and execute it via Stage 4 executor.
 
-    Lock order: orders -> order_items -> recovery_actions (-> payments/products inside executor).
+    Lock order: orders -> order_items -> recovery_actions (-> payments/products).
+    For refund actions on orders with failed payment records, requires explicit
+    staff acknowledgement of every exact failed payment ID.
     Never duplicates refund or inventory logic.
     Does not commit or close conn.
     """
     cleaned_reason = _clean_reason(reason)
+    ack_ids = _validate_acknowledged_failed_payment_ids(acknowledged_failed_payment_ids)
     ts = _now_app_utc()
 
     customer_id, order_id, order_item_id = _load_complaint_action_meta(
@@ -457,6 +483,57 @@ def approve_recovery_action(
                 f"Only 'pending_approval' actions can be approved (current status='{current_status}')."
             )
 
+        # Requirement A: lock and inspect current payments for refund actions
+        # before transitioning status so unacknowledged/stale acknowledgements
+        # keep the action safely in 'pending_approval'.
+        exec_ack_ids: frozenset[int] | None = None
+        if action_type == "refund":
+            cur.execute(
+                """
+                SELECT id, status
+                FROM payments
+                WHERE order_id = %s
+                ORDER BY id ASC
+                FOR UPDATE;
+                """,
+                (order_id,),
+            )
+            payment_rows = cur.fetchall()
+            paid_count = sum(1 for _, p_status in payment_rows if p_status == "paid")
+            current_failed_ids = frozenset(
+                pid for pid, p_status in payment_rows if p_status == "failed"
+            )
+
+            if paid_count != 1:
+                raise StaffConflictError(
+                    "Refund approval requires exactly one paid payment on the order "
+                    f"(found {paid_count})."
+                )
+
+            if current_failed_ids:
+                if ack_ids is None:
+                    raise StaffConflictError(
+                        "Order has failed payment record(s); staff must explicitly acknowledge "
+                        f"all failed payment IDs: {sorted(current_failed_ids)}."
+                    )
+                if ack_ids != current_failed_ids:
+                    missing = sorted(current_failed_ids - ack_ids)
+                    unexpected = sorted(ack_ids - current_failed_ids)
+                    raise StaffConflictError(
+                        "Acknowledged failed payment IDs do not match current failed payments "
+                        f"(missing={missing}, stale_or_invalid={unexpected})."
+                    )
+                exec_ack_ids = ack_ids
+            elif ack_ids:
+                raise StaffConflictError(
+                    "Payment state has changed; acknowledged failed payment IDs "
+                    f"{sorted(ack_ids)} are no longer failed. Please revalidate."
+                )
+        elif ack_ids is not None:
+            raise StaffValidationError(
+                "acknowledged_failed_payment_ids is only valid for 'refund' actions."
+            )
+
         cur.execute(
             """
             UPDATE recovery_actions
@@ -470,6 +547,22 @@ def approve_recovery_action(
         )
         if cur.fetchone() is None:
             raise StaffConflictError("Recovery action is no longer pending approval.")
+
+    if exec_ack_ids:
+        _write_audit_log(
+            conn,
+            complaint_id=complaint_id,
+            step="staff_failed_payment_acknowledged",
+            details={
+                "action_id": action_id,
+                "acknowledged_failed_payment_ids": sorted(exec_ack_ids),
+                "staff_id": staff_id,
+                "staff_email": staff_email,
+                "reason": cleaned_reason,
+                "acknowledged_at": ts.isoformat(),
+            },
+            created_at=ts,
+        )
 
     _write_audit_log(
         conn,
@@ -488,15 +581,20 @@ def approve_recovery_action(
     )
 
     try:
-        exec_result = execute_recovery_action(conn, action_id=action_id, executed_at=ts)
+        exec_result = execute_recovery_action(
+            conn,
+            action_id=action_id,
+            executed_at=ts,
+            acknowledged_failed_payment_ids=exec_ack_ids,
+        )
     except ActionExecutionError as exc:
         raise StaffConflictError(str(exc)) from exc
 
-    # Transition complaint to 'awaiting_customer' only when execution succeeded,
-    # no other actions remain 'pending_approval', and no earlier 'failed' action
-    # remains unresolved on this complaint. (No schema flag exists to mark a failed
-    # action as explicitly reviewed, so we conservatively keep 'awaiting_human'.)
-    # Never mark 'resolved' here (Stage 6).
+    # Exact complaint status rules:
+    # - Case 1: unreviewed failed or pending actions remain -> awaiting_human
+    # - Case 2: all failed actions dismissed, no action succeeded -> awaiting_human
+    # - Case 3: >= 1 succeeded ('done'), no pending or unreviewed failed -> awaiting_customer
+    # - Never mark 'resolved' here (customer confirmation belongs to Stage 6).
     with conn.cursor() as cur:
         if exec_result.status == "done":
             cur.execute(
@@ -513,17 +611,24 @@ def approve_recovery_action(
             cur.execute(
                 """
                 SELECT COUNT(*)
-                FROM recovery_actions
-                WHERE complaint_id = %s
-                  AND status = 'failed';
+                FROM recovery_actions ra
+                WHERE ra.complaint_id = %s
+                  AND ra.status = 'failed'
+                  AND NOT EXISTS (
+                    SELECT 1
+                    FROM audit_log al
+                    WHERE al.complaint_id = ra.complaint_id
+                      AND al.step = 'staff_failed_action_reviewed'
+                      AND al.details->>'action_id' = ra.id::text
+                  );
                 """,
                 (complaint_id,),
             )
-            failed_count = cur.fetchone()[0]
+            unreviewed_failed = cur.fetchone()[0]
 
             new_complaint_status = (
                 "awaiting_human"
-                if (remaining_pending > 0 or failed_count > 0)
+                if (remaining_pending > 0 or unreviewed_failed > 0)
                 else "awaiting_customer"
             )
         else:
@@ -829,4 +934,112 @@ def create_manual_override(
         "reviewed_by": staff_id,
         "executed": False,
         "created_at": ts,
+    }
+
+
+def review_failed_action(
+    conn: psycopg.Connection,
+    *,
+    complaint_id: int,
+    action_id: int,
+    staff_id: int,
+    staff_email: str,
+    decision: str,
+    reason: str,
+) -> dict[str, Any]:
+    """Explicitly acknowledge or dismiss a 'failed' recovery action with audit trail.
+
+    Rules enforced:
+    - recovery_actions.status remains 'failed' (never silently modified).
+    - Never re-executes the failed action.
+    - Prevents duplicate or contradictory repeated reviews (409 Conflict).
+    - Dismissal/acknowledgement alone NEVER transitions the complaint to
+      'awaiting_customer' or 'resolved' (complaint stays in its current status).
+    Does not commit or close conn.
+    """
+    normalized_decision = decision.strip().lower()
+    if normalized_decision not in ALLOWED_FAILED_ACTION_REVIEWS:
+        raise StaffValidationError("decision must be either 'acknowledged' or 'dismissed'.")
+    cleaned_reason = _clean_reason(reason)
+    ts = _now_app_utc()
+
+    customer_id, order_id, order_item_id = _load_complaint_action_meta(
+        conn, complaint_id=complaint_id, action_id=action_id
+    )
+    _lock_order_and_item(
+        conn,
+        customer_id=customer_id,
+        order_id=order_id,
+        order_item_id=order_item_id,
+    )
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT action_type, status
+            FROM recovery_actions
+            WHERE id = %s AND complaint_id = %s
+            FOR UPDATE;
+            """,
+            (action_id, complaint_id),
+        )
+        row = cur.fetchone()
+        if row is None:
+            raise StaffNotFoundError("Recovery action not found for this complaint.")
+
+        action_type, current_status = row
+        if current_status != "failed":
+            raise StaffConflictError(
+                f"Only 'failed' recovery actions can be reviewed/dismissed "
+                f"(current status='{current_status}')."
+            )
+
+        # Prevent duplicate or contradictory repeated reviews of the same failed action
+        cur.execute(
+            """
+            SELECT details->>'decision'
+            FROM audit_log
+            WHERE complaint_id = %s
+              AND step = 'staff_failed_action_reviewed'
+              AND details->>'action_id' = %s
+            LIMIT 1;
+            """,
+            (complaint_id, str(action_id)),
+        )
+        existing = cur.fetchone()
+        if existing is not None:
+            raise StaffConflictError(
+                f"Failed action {action_id} has already been reviewed "
+                f"(decision='{existing[0]}')."
+            )
+
+        cur.execute("SELECT status FROM complaints WHERE id = %s;", (complaint_id,))
+        complaint_status = cur.fetchone()[0]
+
+    _write_audit_log(
+        conn,
+        complaint_id=complaint_id,
+        step="staff_failed_action_reviewed",
+        details={
+            "action_id": action_id,
+            "action_type": action_type,
+            "decision": normalized_decision,
+            "staff_id": staff_id,
+            "staff_email": staff_email,
+            "reason": cleaned_reason,
+            "reviewed_at": ts.isoformat(),
+        },
+        created_at=ts,
+    )
+
+    return {
+        "complaint_id": complaint_id,
+        "complaint_status": complaint_status,
+        "action_id": action_id,
+        "action_type": action_type,
+        "action_status": "failed",
+        "decision": normalized_decision,
+        "reviewed_by": staff_id,
+        "reason": cleaned_reason,
+        "reviewed_at": ts,
     }

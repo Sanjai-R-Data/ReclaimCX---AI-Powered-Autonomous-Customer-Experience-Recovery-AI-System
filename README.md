@@ -2,7 +2,7 @@
 
 TCS Socially Relevant Project (Project 06), AI for Business. Initial sector: **e-commerce**.
 
-> **Status (Day 2 complete):** Repository structure, PostgreSQL 18.6 database schema and seed data, Python 3.11 environment, Ollama `qwen3.5:4b` setup, hardened backend configuration, FastAPI `/health` check, deterministic policy rules engine (`backend/app/policy/`), PostgreSQL fact loader, unit and real-DB integration tests (`65 passed`), and 100-case policy evaluation (`100/100 matched`) are verified. Complaint APIs, action execution, LangGraph pipeline, and React frontend are **planned and not yet implemented**. Timeline: 1 week.
+> **Status (Day 3 + Phase 1 backend hardening complete):** Authentication, customer APIs with Pillow image validation, deterministic policy integration, simulated recovery action execution (with cumulative refund limits and `refunds.recovery_action_id` linkage), staff review/override/failed-action review endpoints, staff-only failed-payment exception handling, customer confirmation/reopen verification, local CORS (`http://localhost:5173`), full test suite (`210 passed`), and policy evaluation (`100/100 matched`) are verified. LangGraph + Ollama AI classification (Day 4) and React frontend (Day 5) are **planned and not yet implemented**. Timeline: 1 week.
 
 ---
 
@@ -87,10 +87,12 @@ customer-recovery/
 │   └── eval/                # Isolated 100-case test_complaints.csv
 ├── database/
 │   ├── schema.sql           # 12-table PostgreSQL schema
-│   └── fix_status.sql       # Updates historical complaint statuses
+│   ├── fix_status.sql       # Updates historical complaint statuses
+│   └── migrations/          # Ordered, idempotent SQL migrations (001+)
 ├── docs/                    # Project documentation and reports
 ├── frontend/                # React + Tailwind CSS app (planned, Day 5)
 ├── scripts/
+│   ├── apply_migrations.py  # Applies database/migrations/*.sql (--target test|demo)
 │   ├── generate_data.py     # Synthetic dataset generator (reference copy)
 │   └── eval_policy.py       # Read-only 100-case deterministic policy evaluation
 ├── uploads/                 # Local damage photos (FR-10; gitignored)
@@ -185,6 +187,9 @@ Pop-Location
 
 # 3. Update historical complaint statuses
 psql -h localhost -p 5432 -U postgres -d customer_recovery -v ON_ERROR_STOP=1 -f database/fix_status.sql
+
+# 4. Apply Phase 1+ SQL migrations (idempotent)
+.\.venv\Scripts\python.exe scripts/apply_migrations.py --target demo
 ```
 
 ### 5. Set Up Ollama Model
@@ -276,7 +281,7 @@ All data used is synthetic or public, and the AI model runs locally.
 
 - [x] Day 1: setup, database load, Ollama verification, config hardening, health endpoint, smoke tests
 - [x] Day 2: deterministic policy rules engine, fact loader, unit & DB integration tests, 100/100 eval
-- [ ] Day 3: backend actions
+- [x] Day 3: backend actions, authentication, customer/staff APIs, confirmation loop, CORS, Phase 1 hardening (`210 passed`)
 - [ ] Day 4: AI workflow
 - [ ] Day 5: frontend
 - [ ] Day 6: testing and evaluation
