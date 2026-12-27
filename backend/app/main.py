@@ -3,12 +3,14 @@ import logging
 import httpx
 from fastapi import FastAPI
 
+from backend.app.api.auth import router as auth_router
 from backend.app.config import settings
 from backend.app.db import check_db_connection
 
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Autonomous Customer Experience Recovery", version="0.1.0")
+app.include_router(auth_router)
 
 
 @app.get("/health")

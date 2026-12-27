@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Iterator
 
 import psycopg
 
@@ -27,3 +28,22 @@ def check_db_connection() -> tuple[bool, str]:
             type(exc).__name__,
         )
         return False, "Database connection failed."
+
+
+def get_db() -> Iterator[psycopg.Connection]:
+    """Yield a caller-owned psycopg connection without auto-committing.
+
+    Rolls back on unhandled exceptions and always closes the connection.
+    """
+    conn = psycopg.connect(
+        settings.database_url.get_secret_value(),
+        connect_timeout=5,
+        autocommit=False,
+    )
+    try:
+        yield conn
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
